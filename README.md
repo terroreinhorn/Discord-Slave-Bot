@@ -34,7 +34,7 @@
 * **🔄 Crashed-Queue Recovery & Persistent Storage:**
   * Saves custom server playlists, personal liked songs (`❤️`), and active queue snapshots in `slave_data.json`. If the bot or laptop restarts mid-session, a **1-click "🔄 Restore Previous Session"** button appears automatically.
 * **🔒 Voice-Chat-Only Control Rule & Smart Auto-Pause:**
-  * Only users currently inside the active voice channel can add, skip, move, or control music. Users outside voice chat can still view `/playlist`, `/np`, `/slave lyrics`, and `/slave help`.
+  * Only users currently inside the active voice channel can add, skip, move, or control music. Users outside voice chat can still view `/playlist`, `/np`, `/slave lyrics`, `/slave like`, `/slave save list`, `/slave load list`, and `/slave help`.
   * Automatically pauses when everyone leaves the voice channel and resumes if someone returns within 3 minutes.
 
 ---
@@ -49,7 +49,7 @@
 | `/playlist [page]` | View the interactive paginated queue + **📄 Full List (Scrollable)** button | 🌍 Everyone |
 | `/np` | Show the single active **Now Playing** card with progress bar & 10 buttons | 🌍 Everyone |
 
-### 🛠️ Full `/slave` Command Suite (22 Subcommands)
+### 🛠️ Full `/slave` Command Suite (25 Subcommands)
 | Command | Description | Access |
 | :--- | :--- | :--- |
 | `/slave play [song or link]` | Play a song (`Composer - Title`) or URL/playlist with live autocomplete | 🔒 Voice Only |
@@ -64,17 +64,17 @@
 | `/slave removedupes` | Remove duplicate songs from the upcoming playlist | 🔒 Voice Only |
 | `/slave autoplay` | Toggle endless **Autoplay Radio** mode when the queue finishes | 🔒 Voice Only |
 | `/slave restore` | Restore and resume the previous interrupted queue after a restart | 🔒 Voice Only |
-| `/slave save [name]` | Save the current song + queue as a server playlist (or `list` to view all) | 🔒 Voice Only |
-| `/slave load [name]` | Load a saved server playlist (with live name autocomplete, or `list` to view all) | 🔒 Voice Only |
+| `/slave save [name]` | Save the current song + queue as a server playlist (or `list` to view all — open to everyone) | 🔒 Voice Only (`list`: 🌍) |
+| `/slave load [name]` | Load a saved server playlist (with live name autocomplete, or `list` to view all — open to everyone) | 🔒 Voice Only (`list`: 🌍) |
 | `/slave deletesaved [name]` | Delete a saved server playlist (with live name autocomplete) | 🔒 Voice Only |
-| `/slave like` | Save the currently playing song to your personal favorites list | 🌍 Everyone |
+| `/slave like` | Toggle heart/save (like or unlike) the currently playing song in your favorites | 🌍 Everyone |
 | `/slave playlikes` | Queue all songs from your personal liked tracks list | 🔒 Voice Only |
 | `/slave lyrics [song]` | Fetch full song lyrics via LRCLIB for the current track or any search query | 🌍 Everyone |
 | `/slave clear` | Clear all upcoming tracks from the playlist while keeping the current song playing | 🔒 Voice Only |
 | `/slave shuffle` | Randomly shuffle all upcoming tracks in the playlist | 🔒 Voice Only |
 | `/slave pause` | Toggle pause/resume on the current track | 🔒 Voice Only |
 | `/slave loop [off \| track \| queue]` | Loop the current song (`track`), the whole playlist (`queue`), or turn loop `off` | 🔒 Voice Only |
-| `/slave volume [1-200]` | Set playback volume from `1%` to `200%` | 🔒 Voice Only |
+| `/slave volume [1-200]` | Set playback volume from `1%` to `200%` (applies immediately on locally cached tracks) | 🔒 Voice Only |
 | `/slave stop` | Stop playback, clear the playlist, and disconnect from voice | 🔒 Voice Only |
 | `/slave help` | Show the complete command list and current version inside Discord | 🌍 Everyone |
 
@@ -85,7 +85,7 @@
 ### 1. Install System Dependencies
 ```bash
 sudo apt update
-sudo apt install -y python3 python3-pip python3-venv ffmpeg nodejs libffi-dev libnacl-dev git
+sudo apt install -y python3 python3-pip python3-venv ffmpeg nodejs libffi-dev libsodium-dev libopus0 git
 ```
 
 ### 2. Clone the Repository & Create the Virtual Environment
@@ -97,11 +97,12 @@ source venv/bin/activate
 pip install -U -r requirements.txt
 ```
 
-### 3. Configure Your Discord Bot Token (`token.txt`)
-1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications) and enable **Message Content Intent** and **Server Members Intent** under the **Bot** tab.
-2. Save your token in a local `token.txt` file inside the project folder (which `.gitignore` automatically protects so it is never pushed to GitHub or overwritten by `git pull`):
+### 3. Configure Your Discord Bot Token (`token.txt` or `DISCORD_TOKEN`)
+1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications) and enable **Message Content Intent** under the **Bot** tab.
+2. Save your token in a local `token.txt` file inside the project folder (which `.gitignore` automatically protects so it is never pushed to GitHub or overwritten by `git pull`), or export `DISCORD_TOKEN` in your environment (optional `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` env vars are also supported):
    ```bash
    echo "YOUR_DISCORD_BOT_TOKEN_HERE" > token.txt
+   chmod 600 token.txt
    ```
 
 ### 4. Run the Bot
