@@ -5,13 +5,13 @@ BOT_VERSION = "v2.2.2"
 
 import asyncio
 import base64
-from collections import deque
 import copy
 import difflib
 import glob
 import html as html_lib
 import io
 import json
+import logging
 import os
 import queue
 import random
@@ -25,18 +25,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 
 import discord
+import yt_dlp
 from discord import app_commands
 from discord.ext import commands
-import yt_dlp
+
+logger = logging.getLogger("slave_bot")
 
 # =====================================================================
-# CONFIGURATION — TOKEN CAN BE PLACED IN token.txt OR ON LINE 35 BELOW
+# CONFIGURATION — TOKEN LOADED FROM `DISCORD_TOKEN` ENV VAR OR `token.txt`
 # =====================================================================
-DISCORD_TOKEN = "YOUR_DISCORD_BOT_TOKEN_HERE"
-
-# Optional file path for keeping your token separate so `git pull` never overwrites it
 TOKEN_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
 
 
@@ -45,7 +45,7 @@ def resolve_discord_token() -> str:
     Loads the Discord bot token from:
       1. Environment variable `DISCORD_TOKEN` (if set)
       2. Local `token.txt` file in the same folder (git-ignored, safe for `git pull` updates!)
-      3. `DISCORD_TOKEN` string on Line 35 above
+    Returns an empty string if no valid token is configured.
     """
     env_token = os.environ.get("DISCORD_TOKEN", "").strip()
     if env_token and env_token != "YOUR_DISCORD_BOT_TOKEN_HERE":
@@ -56,9 +56,9 @@ def resolve_discord_token() -> str:
                 file_token = f.read().strip().strip('"').strip("'")
                 if file_token and file_token != "YOUR_DISCORD_BOT_TOKEN_HERE":
                     return file_token
-        except Exception as e:
-            print(f"[TOKEN WARN] Could not read {TOKEN_FILE_PATH}: {e}")
-    return DISCORD_TOKEN.strip()
+        except OSError as e:
+            logger.warning("[TOKEN] Could not read %s: %s", TOKEN_FILE_PATH, e)
+    return ""
 
 
 # Optional Spotify Developer credentials (prefer env vars; leave empty to use zero-config mode)
@@ -84,10 +84,17 @@ _AUTOCOMPLETE_CACHE_TTL = 180.0  # 3 minutes
 _AUTOCOMPLETE_CACHE_MAX_SIZE = 256
 _AUTOCOMPLETE_CACHE_LOCK = threading.Lock()
 
-# Maximum size for local audio downloads & HTTP text/JSON responses
+# Resource & safety limits
 MAX_LOCAL_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
 MAX_HTTP_TEXT_BYTES = 2 * 1024 * 1024     # 2 MB cap for HTML/API text fetches
 MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024     # 4 MB cap for InnerTube JSON responses
+MAX_QUEUE_SIZE = 500
+MAX_LIKES_PER_USER = 500
+MAX_SAVED_PLAYLISTS_PER_GUILD = 50
+
+# InnerTube client versions (overridable via env vars if YouTube rotates versions)
+YTM_INNERTUBE_CLIENT_VERSION = os.environ.get("YTM_INNERTUBE_CLIENT_VERSION", "1.20260101.01.00")
+YT_INNERTUBE_CLIENT_VERSION = os.environ.get("YT_INNERTUBE_CLIENT_VERSION", "2.20260101.00.00")
 
 # Allowed external media hosts for direct URL playback (prevents SSRF / arbitrary LAN fetches)
 _YOUTUBE_DOMAINS = ("youtube.com", "youtu.be")
@@ -260,9 +267,9 @@ def _backup_corrupt_data_file(path: str) -> None:
     backup_path = f"{path}.corrupt.{int(time.time())}"
     try:
         shutil.copy2(path, backup_path)
-        print(f"[STORAGE WARN] Backed up corrupt data file to {backup_path}")
+        logger.warning(f"[STORAGE WARN] Backed up corrupt data file to {backup_path}")
     except OSError as e:
-        print(f"[STORAGE WARN] Could not back up corrupt {path}: {e}")
+        logger.warning(f"[STORAGE WARN] Could not back up corrupt {path}: {e}")
 
 
 def _load_persistent_data_locked() -> dict:
@@ -289,7 +296,7 @@ def _load_persistent_data_locked() -> dict:
         _PERSISTENT_DATA_CACHE = data
         return _PERSISTENT_DATA_CACHE
     except Exception as e:
-        print(f"[STORAGE WARN] Could not load {DATA_FILE_PATH}: {e}")
+        logger.warning(f"[STORAGE WARN] Could not load {DATA_FILE_PATH}: {e}")
         _backup_corrupt_data_file(DATA_FILE_PATH)
         _PERSISTENT_DATA_CACHE = _empty_persistent_data()
         return _PERSISTENT_DATA_CACHE
@@ -323,7 +330,7 @@ def _write_json_atomic_locked(data: dict) -> None:
         os.replace(tmp_path, target_path)
         tmp_path = None
     except Exception as e:
-        print(f"[STORAGE WARN] Could not save {target_path}: {e}")
+        logger.warning(f"[STORAGE WARN] Could not save {target_path}: {e}")
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -582,7 +589,7 @@ def _search_ytmusic_innertube_sync(query: str, limit: int = 8) -> list[dict]:
             "context": {
                 "client": {
                     "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20240101.01.00",
+                    "clientVersion": YTM_INNERTUBE_CLIENT_VERSION,
                     "hl": "en",
                     "gl": "US",
                 }
@@ -595,7 +602,7 @@ def _search_ytmusic_innertube_sync(query: str, limit: int = 8) -> list[dict]:
         try:
             data = _http_post_json(url, payload, headers=headers, timeout=6.0)
         except Exception as e:
-            print(f"[YTM INNERTUBE WARN] Request failed: {e}")
+            logger.warning(f"[YTM INNERTUBE WARN] Request failed: {e}")
             continue
 
         for item in _walk_json_key(data, "musicResponsiveListItemRenderer"):
@@ -705,7 +712,7 @@ def _search_youtube_innertube_sync(query: str, limit: int = 8) -> list[dict]:
         "context": {
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20240101.00.00",
+                "clientVersion": YT_INNERTUBE_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "US",
             }
@@ -722,7 +729,7 @@ def _search_youtube_innertube_sync(query: str, limit: int = 8) -> list[dict]:
     try:
         data = _http_post_json(url, payload, headers=headers, timeout=7.0)
     except Exception as e:
-        print(f"[YT INNERTUBE WARN] Request failed: {e}")
+        logger.warning(f"[YT INNERTUBE WARN] Request failed: {e}")
         return []
 
     for vr in _walk_json_key(data, "videoRenderer"):
@@ -782,7 +789,7 @@ def _fetch_ytmusic_radio_sync(video_id: str) -> list[dict]:
         "context": {
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20240101.01.00",
+                "clientVersion": YTM_INNERTUBE_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "US",
             }
@@ -829,7 +836,7 @@ def _fetch_ytmusic_radio_sync(video_id: str) -> list[dict]:
             if len(results) >= 10:
                 break
     except Exception as e:
-        print(f"[AUTOPLAY WARN] Radio lookup failed: {e}")
+        logger.warning(f"[AUTOPLAY WARN] Radio lookup failed: {e}")
     return results
 
 
@@ -863,7 +870,7 @@ def _get_spotify_bearer_token() -> str | None:
                     _spotify_token_cache["expires_at"] = now + int(payload.get("expires_in", 3600))
                 return token
         except Exception as e:
-            print(f"[SPOTIFY WARN] Failed to fetch official client_credentials token: {e}")
+            logger.warning(f"[SPOTIFY WARN] Failed to fetch official client_credentials token: {e}")
 
     return None
 
@@ -884,11 +891,11 @@ def _extract_spotify_url_sync(raw_url: str) -> list[dict]:
                 resolved_url = resp.geturl()
             resolved_host = (urllib.parse.urlparse(resolved_url).hostname or "").lower()
             if not _host_matches(resolved_host, ("spotify.com",)):
-                print(f"[SPOTIFY WARN] Ignoring short-link redirect to non-Spotify host: {resolved_host}")
+                logger.warning(f"[SPOTIFY WARN] Ignoring short-link redirect to non-Spotify host: {resolved_host}")
                 return []
             target_url = resolved_url
         except Exception as e:
-            print(f"[SPOTIFY WARN] Could not resolve short link {target_url}: {e}")
+            logger.warning(f"[SPOTIFY WARN] Could not resolve short link {target_url}: {e}")
             return []
     elif not _host_matches(initial_host, ("spotify.com",)):
         return []
@@ -899,7 +906,7 @@ def _extract_spotify_url_sync(raw_url: str) -> list[dict]:
 
     resource_type, resource_id = match.group(1).lower(), match.group(2)
     embed_url = f"https://open.spotify.com/embed/{resource_type}/{resource_id}"
-    print(f"[SPOTIFY] Extracting {resource_type.upper()} ({resource_id}) via {embed_url}")
+    logger.info(f"[SPOTIFY] Extracting {resource_type.upper()} ({resource_id}) via {embed_url}")
 
     try:
         embed_html = _http_get_text(embed_url)
@@ -974,7 +981,7 @@ def _extract_spotify_url_sync(raw_url: str) -> list[dict]:
                     if results:
                         return results
     except Exception as e:
-        print(f"[SPOTIFY WARN] Embed extraction failed for {embed_url}: {e}")
+        logger.warning(f"[SPOTIFY WARN] Embed extraction failed for {embed_url}: {e}")
 
     if resource_type == "track":
         canonical_url = f"https://open.spotify.com/track/{resource_id}"
@@ -1010,7 +1017,7 @@ def _extract_spotify_url_sync(raw_url: str) -> list[dict]:
                     }
                 ]
         except Exception as e:
-            print(f"[SPOTIFY WARN] Static HTML fallback failed: {e}")
+            logger.warning(f"[SPOTIFY WARN] Static HTML fallback failed: {e}")
 
     return []
 
@@ -1062,7 +1069,7 @@ def _search_spotify_and_catalog_sync(query: str, limit: int = 6) -> list[dict]:
             if results:
                 return results
         except Exception as e:
-            print(f"[SPOTIFY API WARN] Catalog search error: {e}")
+            logger.error(f"[SPOTIFY API WARN] Catalog search error: {e}")
 
     itunes_url = (
         f"https://itunes.apple.com/search?term={urllib.parse.quote_plus(query)}"
@@ -1093,7 +1100,7 @@ def _search_spotify_and_catalog_sync(query: str, limit: int = 6) -> list[dict]:
                 }
             )
     except Exception as e:
-        print(f"[CATALOG WARN] iTunes catalog lookup failed: {e}")
+        logger.warning(f"[CATALOG WARN] iTunes catalog lookup failed: {e}")
 
     return results
 
@@ -1248,7 +1255,7 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
                 candidates.append(it)
 
     # 1. Search Priority #1: YouTube Music (Direct InnerTube API + cache)
-    print(f"[SEARCH 1/3] Searching YouTube Music for: '{cleaned}'")
+    logger.info(f"[SEARCH 1/3] Searching YouTube Music for: '{cleaned}'")
     ytm_results = await loop.run_in_executor(
         None, lambda: _search_ytmusic_innertube_sync(cleaned, limit=6)
     )
@@ -1256,11 +1263,11 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
 
     if ytm_results and ytm_results[0].get("match_score", 0.0) >= 0.55:
         best = ytm_results[0]
-        print(f"[SEARCH 1/3] Matched on YouTube Music: {best['title']} (score={best['match_score']:.2f})")
+        logger.info(f"[SEARCH 1/3] Matched on YouTube Music: {best['title']} (score={best['match_score']:.2f})")
         return [best], candidates[:5]
 
     # 2. Search Priority #2: Spotify / Music Catalog
-    print(f"[SEARCH 2/3] Checking Spotify / Music Catalog for: '{cleaned}'")
+    logger.info(f"[SEARCH 2/3] Checking Spotify / Music Catalog for: '{cleaned}'")
     sp_results = await loop.run_in_executor(
         None, lambda: _search_spotify_and_catalog_sync(cleaned, limit=5)
     )
@@ -1268,11 +1275,11 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
 
     if sp_results and sp_results[0].get("match_score", 0.0) >= 0.60:
         best = sp_results[0]
-        print(f"[SEARCH 2/3] Matched on Spotify Catalog: {best['title']} (score={best['match_score']:.2f})")
+        logger.info(f"[SEARCH 2/3] Matched on Spotify Catalog: {best['title']} (score={best['match_score']:.2f})")
         return [best], candidates[:5]
 
     # 3. Search Priority #3: Basic YouTube (InnerTube + yt-dlp fallback)
-    print(f"[SEARCH 3/3] Checking basic YouTube for: '{cleaned}'")
+    logger.info(f"[SEARCH 3/3] Checking basic YouTube for: '{cleaned}'")
     yt_results = await loop.run_in_executor(
         None, lambda: _search_youtube_innertube_sync(cleaned, limit=6)
     )
@@ -1289,7 +1296,7 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
                     if parsed:
                         yt_results.append(parsed)
         except Exception as e:
-            print(f"[SEARCH WARN] yt-dlp fallback failed: {e}")
+            logger.warning(f"[SEARCH WARN] yt-dlp fallback failed: {e}")
 
     _add_candidates(yt_results)
 
@@ -1301,11 +1308,11 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
 
     if candidates and candidates[0].get("match_score", 0.0) >= 0.52:
         best = candidates[0]
-        print(f"[SEARCH MATCH] Selected best match: {best['title']} [{best['source']}] (score={best['match_score']:.2f})")
+        logger.info(f"[SEARCH MATCH] Selected best match: {best['title']} [{best['source']}] (score={best['match_score']:.2f})")
         return [best], candidates[:5]
 
     # 4. If no confident match was found, gather broadened "Did you mean?" suggestions
-    print(f"[SEARCH SUGGESTIONS] No confident match for '{cleaned}'. Building candidate list...")
+    logger.info(f"[SEARCH SUGGESTIONS] No confident match for '{cleaned}'. Building candidate list...")
     words = [w for w in re.split(r"\s+", cleaned) if len(w) >= 3]
     if len(words) >= 2:
         broad_query = " ".join(words[:2])
@@ -1348,16 +1355,18 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
 
         if _host_matches(parsed_host, _SPOTIFY_DOMAINS):
             entries = await loop.run_in_executor(None, lambda: _extract_spotify_url_sync(cleaned))
-            print(f"[SPOTIFY] Found {len(entries)} track(s) from Spotify URL.")
+            logger.info(f"[SPOTIFY] Found {len(entries)} track(s) from Spotify URL.")
             return entries, []
 
         if _host_matches(parsed_host, _YOUTUBE_DOMAINS):
             clean_url, is_playlist, source_label = _normalize_youtube_url(cleaned)
         else:
-            clean_url, is_playlist, source_label = cleaned, False, "SoundCloud"
+            sc_path = urllib.parse.urlparse(cleaned).path.lower()
+            is_sc_set = "/sets/" in sc_path
+            clean_url, is_playlist, source_label = cleaned, is_sc_set, "SoundCloud"
 
         mode_str = "PLAYLIST" if is_playlist else "SINGLE TRACK"
-        print(f"[YT-DLP] Extracting direct {source_label} {mode_str} URL: {clean_url}")
+        logger.info(f"[YT-DLP] Extracting direct {source_label} {mode_str} URL: {clean_url}")
 
         opts = dict(YTDL_FLAT_OPTS if is_playlist else YTDL_SINGLE_OPTS)
 
@@ -1431,7 +1440,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
                 }
             )
 
-        print(f"[YT-DLP] Found {len(entries)} track(s) from URL.")
+        logger.info(f"[YT-DLP] Found {len(entries)} track(s) from URL.")
         return entries, []
 
     return await search_tracks_with_suggestions(cleaned)
@@ -1450,9 +1459,9 @@ def _prune_old_cached_files_sync(max_age_seconds: float = 7200.0) -> None:
                 try:
                     os.remove(fpath)
                 except OSError as e:
-                    print(f"[CACHE PRUNE WARN] Could not remove {fpath}: {e}")
+                    logger.warning(f"[CACHE PRUNE WARN] Could not remove {fpath}: {e}")
     except OSError as e:
-        print(f"[CACHE PRUNE WARN] Could not scan {TEMP_CACHE_DIR}: {e}")
+        logger.warning(f"[CACHE PRUNE WARN] Could not scan {TEMP_CACHE_DIR}: {e}")
 
 
 def _probe_stream_url_sync(stream_url: str, http_headers: dict | None) -> bool:
@@ -1477,10 +1486,10 @@ def _probe_stream_url_sync(stream_url: str, http_headers: dict | None) -> bool:
             chunk = resp.read(64)
             return status in (200, 206) and len(chunk) > 0
     except urllib.error.HTTPError as e:
-        print(f"[STREAM PROBE WARN] HTTP {e.code} on direct stream URL.")
+        logger.warning(f"[STREAM PROBE WARN] HTTP {e.code} on direct stream URL.")
         return False
     except Exception as e:
-        print(f"[STREAM PROBE WARN] Probe error: {e}")
+        logger.error(f"[STREAM PROBE WARN] Probe error: {e}")
         return False
 
 
@@ -1526,10 +1535,10 @@ def _download_audio_to_temp_sync(target_url: str) -> tuple[dict | None, str | No
             matches = glob.glob(os.path.join(TEMP_CACHE_DIR, f"{token}.*"))
             for filepath in matches:
                 if not filepath.endswith(".part") and os.path.getsize(filepath) > 0:
-                    print(f"[LOCAL CACHE] Cached clean local audio file: {filepath}")
+                    logger.info(f"[LOCAL CACHE] Cached clean local audio file: {filepath}")
                     return info, filepath
     except Exception as e:
-        print(f"[LOCAL CACHE WARN] Primary local download failed, trying fallback clients: {e}")
+        logger.warning(f"[LOCAL CACHE WARN] Primary local download failed, trying fallback clients: {e}")
 
     dl_opts["extractor_args"] = {
         "youtube": {
@@ -1546,10 +1555,10 @@ def _download_audio_to_temp_sync(target_url: str) -> tuple[dict | None, str | No
             matches = glob.glob(os.path.join(TEMP_CACHE_DIR, f"{token}.*"))
             for filepath in matches:
                 if not filepath.endswith(".part") and os.path.getsize(filepath) > 0:
-                    print(f"[LOCAL CACHE] Cached clean local audio file (fallback client): {filepath}")
+                    logger.info(f"[LOCAL CACHE] Cached clean local audio file (fallback client): {filepath}")
                     return info, filepath
     except Exception as e:
-        print(f"[LOCAL CACHE ERROR] Download failed for {target_url}: {e}")
+        logger.error(f"[LOCAL CACHE ERROR] Download failed for {target_url}: {e}")
 
     return None, None
 
@@ -1588,9 +1597,9 @@ def _extract_verified_stream_sync(
                 headers = dict(data.get("http_headers") or {})
                 if _probe_stream_url_sync(s_url, headers):
                     return data, s_url, headers, None
-                print(f"[STREAM RESOLVER] {label} stream URL failed HTTP probe, trying next layer...")
+                logger.warning(f"[STREAM RESOLVER] {label} stream URL failed HTTP probe, trying next layer...")
         except Exception as e:
-            print(f"[STREAM RESOLVER WARN] {label} extraction error: {e}")
+            logger.error(f"[STREAM RESOLVER WARN] {label} extraction error: {e}")
 
     if not prefer_local_file and not is_live:
         info, local_path = _download_audio_to_temp_sync(target_url)
@@ -1620,7 +1629,7 @@ async def resolve_stream(track_item: dict) -> dict | None:
 
     if is_catalog_source:
         search_query = track_item.get("search_query") or track_item.get("title") or ""
-        print(f"[SPOTIFY -> AUDIO] Resolving playable studio stream for: '{search_query}'")
+        logger.info(f"[SPOTIFY -> AUDIO] Resolving playable studio stream for: '{search_query}'")
         target_watch_url = None
 
         ytm_matches = await loop.run_in_executor(
@@ -1720,13 +1729,13 @@ def _cleanup_track_temp_file(track: dict | None) -> None:
             try:
                 os.remove(lf)
             except OSError as e:
-                print(f"[CACHE CLEANUP WARN] Could not remove {lf}: {e}")
+                logger.warning(f"[CACHE CLEANUP WARN] Could not remove {lf}: {e}")
     lf_direct = track.get("local_file")
     if lf_direct and os.path.exists(lf_direct):
         try:
             os.remove(lf_direct)
         except OSError as e:
-            print(f"[CACHE CLEANUP WARN] Could not remove {lf_direct}: {e}")
+            logger.warning(f"[CACHE CLEANUP WARN] Could not remove {lf_direct}: {e}")
 
 
 def _is_pre_resolved_stream_valid(pre: dict | None, resolved_at: float) -> bool:
@@ -1775,7 +1784,7 @@ def _fetch_lyrics_sync(query_or_title: str, artist_hint: str = "", track_hint: s
                     "lyrics": plain,
                 }
     except Exception as e:
-        print(f"[LYRICS WARN] LRCLIB lookup failed: {e}")
+        logger.warning(f"[LYRICS WARN] LRCLIB lookup failed: {e}")
     return None
 
 
@@ -1846,7 +1855,7 @@ class BufferedOpusSource(discord.AudioSource):
                         continue
         except Exception as e:
             if not self._stop_event.is_set():
-                print(f"[BUFFER THREAD WARN] {e}")
+                logger.warning(f"[BUFFER THREAD WARN] {e}")
             self._ready_event.set()
             try:
                 self._queue.put_nowait(b"")
@@ -1886,7 +1895,7 @@ class BufferedOpusSource(discord.AudioSource):
         try:
             self.inner.cleanup()
         except Exception as e:
-            print(f"[AUDIO CLEANUP WARN] Inner FFmpeg cleanup error: {e}")
+            logger.error(f"[AUDIO CLEANUP WARN] Inner FFmpeg cleanup error: {e}")
 
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=1.0)
@@ -1895,7 +1904,7 @@ class BufferedOpusSource(discord.AudioSource):
             try:
                 os.remove(self.local_file)
             except OSError as e:
-                print(f"[AUDIO CLEANUP WARN] Could not remove temp file {self.local_file}: {e}")
+                logger.warning(f"[AUDIO CLEANUP WARN] Could not remove temp file {self.local_file}: {e}")
 
 
 _HTTP_HEADER_KEY_RE = re.compile(r"^[A-Za-z0-9-]+$")
@@ -2045,7 +2054,7 @@ def _schedule_persistent_data_flush() -> None:
         if not f.cancelled():
             exc = f.exception()
             if exc:
-                print(f"[STORAGE WARN] Async flush failed: {exc}")
+                logger.warning(f"[STORAGE WARN] Async flush failed: {exc}")
 
     fut.add_done_callback(_log_flush_error)
 
@@ -2065,8 +2074,12 @@ def _serialize_track_for_storage(track: dict) -> dict:
     }
 
 
-def save_liked_track_for_user(user_id: int, track: dict) -> tuple[bool, str]:
-    """Saves `track` to a user's personal liked songs list in `slave_data.json`."""
+def toggle_liked_track_for_user(user_id: int, track: dict) -> tuple[bool, str]:
+    """
+    Toggles `track` in a user's personal liked songs list in `slave_data.json`:
+    - If already liked, removes (unlikes) it and returns `(False, msg)`.
+    - Otherwise adds it (respecting `MAX_LIKES_PER_USER`) and returns `(True, msg)`.
+    """
     serialized = _serialize_track_for_storage(track)
     norm_title = _normalize_for_match(serialized["title"])
     uid = str(user_id)
@@ -2074,14 +2087,75 @@ def save_liked_track_for_user(user_id: int, track: dict) -> tuple[bool, str]:
     with _STORAGE_LOCK:
         data = _load_persistent_data_locked()
         user_likes: list[dict] = data.setdefault("likes", {}).setdefault(uid, [])
-        for existing in user_likes:
+        for idx, existing in enumerate(user_likes):
             if _normalize_for_match(existing.get("title", "")) == norm_title:
-                return False, f"❤️ **{serialized['title']}** is already in your liked songs ({len(user_likes)} total)."
-        user_likes.append(serialized)
-        total_likes = len(user_likes)
+                user_likes.pop(idx)
+                total_likes = len(user_likes)
+                liked_now = False
+                break
+        else:
+            if len(user_likes) >= MAX_LIKES_PER_USER:
+                return (
+                    False,
+                    f"⚠️ Your liked songs list is full (`{MAX_LIKES_PER_USER}` max). "
+                    "Click **❤️ Like** or run `/slave like` on a liked track to remove it first.",
+                )
+            user_likes.append(serialized)
+            total_likes = len(user_likes)
+            liked_now = True
 
     _schedule_persistent_data_flush()
-    return True, f"❤️ Saved **{serialized['title']}** to your personal liked songs! (`{total_likes}` total)"
+    if liked_now:
+        return True, f"❤️ Saved **{serialized['title']}** to your liked songs! (`{total_likes}` total)"
+    return False, f"💔 Removed **{serialized['title']}** from your liked songs. (`{total_likes}` remaining)"
+
+
+# Backward-compatible alias
+save_liked_track_for_user = toggle_liked_track_for_user
+
+
+def enqueue_tracks_capped(
+    state: GuildMusicState,
+    tracks: list[dict],
+    *,
+    play_next_flag: bool = False,
+) -> tuple[int, int]:
+    """
+    Appends (or prepends) tracks into `state.queue` without exceeding `MAX_QUEUE_SIZE`.
+    Returns `(added_count, skipped_count)`.
+    """
+    available = max(0, MAX_QUEUE_SIZE - len(state.queue))
+    to_add = tracks[:available]
+    skipped = len(tracks) - len(to_add)
+    if play_next_flag:
+        for t in reversed(to_add):
+            state.queue.appendleft(t)
+    else:
+        for t in to_add:
+            state.queue.append(t)
+    return len(to_add), skipped
+
+
+def build_saved_playlists_embed(guild_pl: dict[str, list[dict]]) -> discord.Embed:
+    """Builds a Saved Server Playlists embed safely truncated within Discord's 4,096-char limit."""
+    lines: list[str] = []
+    char_count = 0
+    shown = 0
+    total = len(guild_pl)
+    for p_name, tracks in guild_pl.items():
+        line = f"• **`{p_name}`** — `{len(tracks)} track(s)`"
+        if char_count + len(line) + 1 > 3800:
+            remaining = total - shown
+            lines.append(f"*…and {remaining} more playlist(s).*")
+            break
+        lines.append(line)
+        char_count += len(line) + 1
+        shown += 1
+    return discord.Embed(
+        title=f"💾 Saved Server Playlists ({total})",
+        description="\n".join(lines),
+        color=discord.Color.blurple(),
+    )
 
 
 def save_active_session_snapshot(guild_id: int, state: GuildMusicState, clear_snapshot: bool = False) -> None:
@@ -2288,7 +2362,21 @@ def build_full_playlist_text(state: GuildMusicState) -> str:
 
 
 class BaseSafeView(discord.ui.View):
-    """Base View with error handling so button failures report cleanly instead of silently timing out."""
+    """Base View with error handling and clean button disabling on timeout."""
+
+    def __init__(self, *, timeout: float | None = 180):
+        super().__init__(timeout=timeout)
+        self.message: discord.Message | None = None
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
     async def on_error(
         self,
@@ -2296,7 +2384,7 @@ class BaseSafeView(discord.ui.View):
         error: Exception,
         item: discord.ui.Item,
     ) -> None:
-        print(f"[UI VIEW ERROR] {type(self).__name__}.{getattr(item, 'label', item)}: {error}")
+        logger.error("[UI VIEW] %s.%s: %s", type(self).__name__, getattr(item, "label", item), error)
         msg = "⚠️ Something went wrong handling that button. Please try again."
         try:
             if interaction.response.is_done():
@@ -2315,7 +2403,8 @@ class NowPlayingControlView(BaseSafeView):
     """
 
     def __init__(self, bot_instance: "SlaveBot", guild_id: int):
-        super().__init__(timeout=600)
+        # Kept active until replaced/deleted by delete_previous_np_card so long mixes (>10m) stay interactive
+        super().__init__(timeout=None)
         self.bot_instance = bot_instance
         self.guild_id = guild_id
 
@@ -2409,14 +2498,17 @@ class NowPlayingControlView(BaseSafeView):
         state = await self._verify_voice(interaction)
         if not state:
             return
-        if len(state.queue) < 2:
-            await interaction.response.send_message("❌ Need at least 2 tracks in the playlist to shuffle.", ephemeral=True)
-            return
-        temp = list(state.queue)
-        random.shuffle(temp)
-        state.queue = deque(temp)
-        self.bot_instance.trigger_pre_resolve(self.guild_id)
-        save_active_session_snapshot(self.guild_id, state)
+        async with state.lock:
+            if len(state.queue) < 2:
+                await interaction.response.send_message(
+                    "❌ Need at least 2 tracks in the playlist to shuffle.", ephemeral=True
+                )
+                return
+            temp = list(state.queue)
+            random.shuffle(temp)
+            state.queue = deque(temp)
+            self.bot_instance.trigger_pre_resolve(self.guild_id)
+            save_active_session_snapshot(self.guild_id, state)
         await interaction.response.edit_message(embed=build_now_playing_embed(state), view=self)
 
     @discord.ui.button(emoji="❤️", label="Like", style=discord.ButtonStyle.success, row=1)
@@ -2425,7 +2517,7 @@ class NowPlayingControlView(BaseSafeView):
         if not state.current:
             await interaction.response.send_message("❌ Nothing is currently playing to like.", ephemeral=True)
             return
-        _, msg = save_liked_track_for_user(interaction.user.id, state.current)
+        _, msg = toggle_liked_track_for_user(interaction.user.id, state.current)
         await interaction.response.send_message(msg, ephemeral=True)
 
     @discord.ui.button(emoji="📜", label="Lyrics", style=discord.ButtonStyle.secondary, row=1)
@@ -2479,9 +2571,10 @@ class NowPlayingControlView(BaseSafeView):
         state.normalize_audio = not state.normalize_audio
         save_active_session_snapshot(self.guild_id, state)
         await interaction.response.edit_message(embed=build_now_playing_embed(state), view=self)
+        applied_now = await self.bot_instance.apply_live_audio_setting(self.guild_id)
+        timing_note = "*(applied immediately!)*" if applied_now else "*(applies to the next track or `/slave seek`)*"
         await interaction.followup.send(
-            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** "
-            "*(applies to the next track or `/slave seek`)*.",
+            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** {timing_note}.",
             ephemeral=True,
         )
 
@@ -2706,7 +2799,7 @@ class SlaveBot(commands.Bot):
         try:
             return await channel.send(*args, **kwargs)
         except discord.HTTPException as e:
-            print(f"[CHANNEL SEND WARN] Could not send message: {e}")
+            logger.warning(f"[CHANNEL SEND WARN] Could not send message: {e}")
             return None
 
     async def ensure_voice_connected(
@@ -2724,7 +2817,7 @@ class SlaveBot(commands.Bot):
         except discord.Forbidden:
             return False, "❌ I don't have permission to join or speak in that voice channel."
         except Exception as e:
-            print(f"[VOICE CONNECT ERROR] Failed to join {voice_channel}: {e}")
+            logger.error(f"[VOICE CONNECT ERROR] Failed to join {voice_channel}: {e}")
             return False, "❌ Failed to join the voice channel. Please check permissions and try again."
 
     async def delete_previous_np_card(self, state: GuildMusicState) -> None:
@@ -2769,18 +2862,18 @@ class SlaveBot(commands.Bot):
                     next_track.get("_pre_resolved_at", 0.0),
                 ):
                     return
-                print(f"[PRE-RESOLVE ⚡] Pre-caching audio for Up Next (#1): {next_track.get('title')}")
+                logger.info(f"[PRE-RESOLVE ⚡] Pre-caching audio for Up Next (#1): {next_track.get('title')}")
                 resolved = await resolve_stream(next_track)
                 if resolved and state.queue and state.queue[0] is next_track:
                     next_track["_pre_resolved_stream"] = resolved
                     next_track["_pre_resolved_at"] = time.monotonic()
-                    print(f"[PRE-RESOLVE ⚡] Ready for instant transition: {resolved.get('title')}")
+                    logger.info(f"[PRE-RESOLVE ⚡] Ready for instant transition: {resolved.get('title')}")
                 elif resolved and resolved.get("local_file"):
                     _cleanup_track_temp_file(resolved)
             except asyncio.CancelledError:
                 pass
             except Exception as e:
-                print(f"[PRE-RESOLVE WARN] Background pre-load error: {e}")
+                logger.error(f"[PRE-RESOLVE WARN] Background pre-load error: {e}")
 
         state.pre_resolve_task = asyncio.create_task(_pre_resolve_worker())
 
@@ -2807,12 +2900,12 @@ class SlaveBot(commands.Bot):
                     if vc.is_playing() or vc.is_paused():
                         vc.stop()
                 except Exception as e:
-                    print(f"[VOICE STOP WARN] Error stopping player: {e}")
+                    logger.error(f"[VOICE STOP WARN] Error stopping player: {e}")
                 try:
                     if vc.is_connected():
                         await vc.disconnect()
                 except Exception as e:
-                    print(f"[VOICE DISCONNECT WARN] Error disconnecting: {e}")
+                    logger.error(f"[VOICE DISCONNECT WARN] Error disconnecting: {e}")
 
             _cleanup_track_temp_file(state.current)
             for t in state.queue:
@@ -2858,17 +2951,25 @@ class SlaveBot(commands.Bot):
         state.consecutive_failures = 0
 
         tracks = sess.get("tracks", [])
+        prepared = []
         for t in tracks:
             copy_t = dict(t)
             copy_t["requester"] = f"{user.display_name} (Restored)"
-            state.queue.append(copy_t)
+            prepared.append(copy_t)
+
+        async with state.lock:
+            added_count, skipped_count = enqueue_tracks_capped(state, prepared)
+
+        if added_count == 0:
+            return False, f"⚠️ The playlist is full (`{MAX_QUEUE_SIZE}` tracks max)."
 
         if not state.voice_client.is_playing() and not state.voice_client.is_paused():
             await self.play_next(guild.id)
         else:
             self.trigger_pre_resolve(guild.id)
 
-        return True, f"🔄 Restored **{len(tracks)} track(s)** from your previous session!"
+        cap_note = f" *(skipped {skipped_count} due to {MAX_QUEUE_SIZE}-track cap)*" if skipped_count else ""
+        return True, f"🔄 Restored **{added_count} track(s)** from your previous session!{cap_note}"
 
     async def update_presence_status(self) -> None:
         """Dynamically updates slave's Discord status to show the currently playing 'Composer - Song'."""
@@ -2888,50 +2989,56 @@ class SlaveBot(commands.Bot):
             else:
                 await self.change_presence(activity=None)
         except Exception as e:
-            print(f"[PRESENCE WARN] Could not update presence: {e}")
+            logger.warning(f"[PRESENCE WARN] Could not update presence: {e}")
 
     async def on_guild_join(self, guild: discord.Guild):
         """Immediately syncs Hybrid /slave + shortcut commands to newly joined servers."""
         try:
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            print(f"[SYNC] Synced commands to newly joined guild: {guild.name} (ID: {guild.id})")
+            logger.info(f"[SYNC] Synced commands to newly joined guild: {guild.name} (ID: {guild.id})")
         except Exception as e:
-            print(f"[SYNC WARN] Failed to sync commands to {guild.name}: {e}")
+            logger.warning(f"[SYNC WARN] Failed to sync commands to {guild.name}: {e}")
 
     async def on_ready(self):
-        print("=" * 64)
-        print(f"slave Music Bot — Version: {BOT_VERSION}")
-        print(f"Logged in as: {self.user} (ID: {self.user.id})")
+        logger.info("=" * 64)
+        logger.info(f"slave Music Bot — Version: {BOT_VERSION}")
+        logger.info(f"Logged in as: {self.user} (ID: {self.user.id})")
 
         if self._startup_done:
-            print(f"Gateway reconnected ({len(self.guilds)} server(s)) — skipping duplicate command sync.")
-            print("=" * 64)
+            logger.info(f"Gateway reconnected ({len(self.guilds)} server(s)) — skipping duplicate command sync.")
+            logger.info("=" * 64)
             return
         self._startup_done = True
 
         await asyncio.to_thread(_prune_old_cached_files_sync)
 
         ffmpeg_path = shutil.which("ffmpeg")
-        print(f"FFmpeg installed: {'YES (' + ffmpeg_path + ')' if ffmpeg_path else 'NO! Please install ffmpeg'}")
+        if ffmpeg_path:
+            logger.info(f"FFmpeg installed: YES ({ffmpeg_path})")
+        else:
+            logger.warning("FFmpeg installed: NO! Please install ffmpeg")
         js_runtime = shutil.which("deno") or shutil.which("node") or shutil.which("nodejs")
-        print(f"JS Runtime (node/deno): {'YES (' + js_runtime + ')' if js_runtime else 'Not found (optional: sudo apt install nodejs)'}")
+        if js_runtime:
+            logger.info(f"JS Runtime (node/deno): YES ({js_runtime})")
+        else:
+            logger.warning("JS Runtime (node/deno): Not found (optional: sudo apt install nodejs)")
 
         try:
             import nacl  # noqa: F401
-            print("PyNaCl (voice library) installed: YES")
+            logger.info("PyNaCl (voice library) installed: YES")
         except ImportError:
-            print("PyNaCl (voice library) installed: NO! Run: pip install PyNaCl")
+            logger.warning("PyNaCl (voice library) installed: NO! Run: pip install PyNaCl")
 
-        print(f"Connected to {len(self.guilds)} server(s):")
+        logger.info(f"Connected to {len(self.guilds)} server(s):")
         global_cmds = list(self.tree.get_commands(guild=None))
         for guild in self.guilds:
-            print(f" - {guild.name} (ID: {guild.id}) -> Syncing Hybrid /slave + shortcut commands...")
+            logger.info(f" - {guild.name} (ID: {guild.id}) -> Syncing Hybrid /slave + shortcut commands...")
             try:
                 self.tree.copy_global_to(guild=guild)
                 await self.tree.sync(guild=guild)
             except Exception as e:
-                print(f"   Failed to sync to {guild.name}: {e}")
+                logger.warning(f"   Failed to sync to {guild.name}: {e}")
 
         # Remove any stale Discord-side global commands to prevent duplicates while keeping
         # the global definitions intact in `self.tree` for `on_guild_join`.
@@ -2939,7 +3046,7 @@ class SlaveBot(commands.Bot):
             self.tree.clear_commands(guild=None)
             await self.tree.sync(guild=None)
         except Exception as e:
-            print(f"Global cleanup note: {e}")
+            logger.info(f"Global cleanup note: {e}")
         finally:
             for cmd in global_cmds:
                 self.tree.add_command(cmd, override=True)
@@ -2969,10 +3076,11 @@ class SlaveBot(commands.Bot):
                         ),
                         color=discord.Color.green(),
                     )
-                    await self._safe_send(ch, embed=emb, view=SessionRestoreView(self, guild.id))
+                    restore_view = SessionRestoreView(self, guild.id)
+                    restore_view.message = await self._safe_send(ch, embed=emb, view=restore_view)
 
-        print(f"slave {BOT_VERSION} is online and ready!")
-        print("=" * 64)
+        logger.info(f"slave {BOT_VERSION} is online and ready!")
+        logger.info("=" * 64)
 
     async def on_voice_state_update(
         self,
@@ -3034,7 +3142,7 @@ class SlaveBot(commands.Bot):
                     except asyncio.CancelledError:
                         pass
                     except Exception as e:
-                        print(f"[AUTO-LEAVE WARN] Disconnect task error: {e}")
+                        logger.error(f"[AUTO-LEAVE WARN] Disconnect task error: {e}")
 
                 state.alone_disconnect_task = asyncio.create_task(_wait_and_leave())
         else:
@@ -3049,6 +3157,48 @@ class SlaveBot(commands.Bot):
                 vc.resume()
                 await self._safe_send(state.text_channel, "▶️ **Welcome back!** Resumed playback automatically.")
 
+    async def apply_live_audio_setting(self, guild_id: int) -> bool:
+        """
+        Immediately applies a volume or loudness-normalization change by re-seeking the current
+        track when playing from a local cached file. Returns True if applied live, False otherwise.
+        """
+        state = self.get_guild_state(guild_id)
+        if not state.current or not state.voice_client or not state.voice_client.is_connected():
+            return False
+        local_file = state.current.get("local_file")
+        if not local_file or not os.path.exists(local_file):
+            return False
+        if not (state.voice_client.is_playing() or state.voice_client.is_paused()):
+            return False
+        was_paused = state.voice_client.is_paused()
+        pos = max(0, int(state.get_elapsed_seconds()))
+        dur = int(state.current.get("duration") or 0)
+        if dur > 0 and pos >= dur:
+            pos = max(0, dur - 1)
+        await self.play_next(guild_id, seek_seconds=pos)
+        if was_paused and state.voice_client and state.voice_client.is_playing():
+            state.voice_client.pause()
+            state.paused_at = time.monotonic()
+        return True
+
+    async def close(self) -> None:
+        """Gracefully stops active guild players, flushes persistent storage, and closes the bot."""
+        logger.info("[SHUTDOWN] Gracefully shutting down slave %s...", BOT_VERSION)
+        for gid in list(self.music_states.keys()):
+            try:
+                await self.stop_and_cleanup(gid, clear_session=False)
+            except Exception as e:
+                logger.warning("[SHUTDOWN] Error cleaning up guild %s: %s", gid, e)
+        for task in list(self._background_tasks):
+            if not task.done():
+                task.cancel()
+        self._background_tasks.clear()
+        try:
+            await asyncio.to_thread(_flush_persistent_data_sync)
+        except Exception as e:
+            logger.warning("[SHUTDOWN] Final storage flush error: %s", e)
+        await super().close()
+
     def _schedule_after_playing(
         self,
         guild_id: int,
@@ -3056,10 +3206,13 @@ class SlaveBot(commands.Bot):
         error: Exception | None,
         started_at: float,
         was_seek: bool,
+        expected_duration: int = 0,
     ) -> None:
         """Event-loop bridge invoked via call_soon_threadsafe from discord.py's AudioPlayer thread."""
         task = self.loop.create_task(
-            self._handle_track_finished(guild_id, play_gen, error, started_at, was_seek)
+            self._handle_track_finished(
+                guild_id, play_gen, error, started_at, was_seek, expected_duration
+            )
         )
         self._background_tasks.add(task)
 
@@ -3068,7 +3221,11 @@ class SlaveBot(commands.Bot):
             if not t.cancelled():
                 exc = t.exception()
                 if exc:
-                    print(f"[PLAYER TASK ERROR] Unhandled error advancing queue for guild {guild_id}: {exc}")
+                    logger.error(
+                        "[PLAYER TASK] Unhandled error advancing queue for guild %s: %s",
+                        guild_id,
+                        exc,
+                    )
 
         task.add_done_callback(_on_done)
 
@@ -3079,21 +3236,24 @@ class SlaveBot(commands.Bot):
         error: Exception | None,
         started_at: float,
         was_seek: bool,
+        expected_duration: int = 0,
     ) -> None:
         """Handles end-of-track transitions safely on the asyncio event loop."""
         if error:
-            print(f"[PLAYER ERROR] {error}")
+            logger.error("[PLAYER] %s", error)
 
         state = self.get_guild_state(guild_id)
         if play_gen != state.playback_generation:
             return
 
         play_duration = time.monotonic() - started_at
-        if not state.user_skipped and play_duration < 4.0 and not was_seek:
+        is_short_track = 0 < expected_duration < 8
+        if not state.user_skipped and not was_seek and not is_short_track and play_duration < 4.0:
             state.consecutive_failures += 1
-            print(
-                f"[PLAYER WARN] Track ended prematurely after {play_duration:.1f}s "
-                f"(failure #{state.consecutive_failures})"
+            logger.warning(
+                "[PLAYER] Track ended prematurely after %.1fs (failure #%d)",
+                play_duration,
+                state.consecutive_failures,
             )
         else:
             state.consecutive_failures = 0
@@ -3194,7 +3354,7 @@ class SlaveBot(commands.Bot):
                     elif state.autoplay and (prev_current or state.history):
                         seed_track = prev_current or state.history[-1]
                         seed_vid = seed_track.get("video_id", "")
-                        print(f"[AUTOPLAY] Finding related song for: {seed_track.get('title')}")
+                        logger.info("[AUTOPLAY] Finding related song for: %s", seed_track.get("title"))
                         radio_candidates = []
                         if len(str(seed_vid)) == 11:
                             radio_candidates = await asyncio.to_thread(_fetch_ytmusic_radio_sync, seed_vid)
@@ -3240,13 +3400,13 @@ class SlaveBot(commands.Bot):
                             pre_stream.get("http_headers"),
                         )
                     if pre_ok:
-                        print(f"[ZERO-GAP ⚡] Starting pre-cached track immediately: {pre_stream.get('title')}")
+                        logger.info("[ZERO-GAP] Starting pre-cached track immediately: %s", pre_stream.get("title"))
                         stream_info = pre_stream
                         used_pre_resolved = True
                         if next_item.get("requester"):
                             stream_info["requester"] = next_item["requester"]
                     else:
-                        print("[PRE-RESOLVE] Cached HTTP stream expired; re-resolving fresh stream...")
+                        logger.info("[PRE-RESOLVE] Cached HTTP stream expired; re-resolving fresh stream...")
                         stream_info = await resolve_stream(next_item)
                 else:
                     if pre_stream:
@@ -3274,7 +3434,7 @@ class SlaveBot(commands.Bot):
                         normalize_audio=state.normalize_audio,
                     )
                 except Exception as e:
-                    print(f"[FFMPEG ERROR] {e}")
+                    logger.error("[FFMPEG] %s", e)
                     _cleanup_track_temp_file(stream_info)
                     if used_pre_resolved:
                         fresh_stream = await resolve_stream(next_item)
@@ -3291,7 +3451,7 @@ class SlaveBot(commands.Bot):
                                 )
                                 stream_info = fresh_stream
                             except Exception as retry_err:
-                                print(f"[FFMPEG RETRY ERROR] {retry_err}")
+                                logger.error("[FFMPEG RETRY] %s", retry_err)
                                 _cleanup_track_temp_file(fresh_stream)
                                 source = None
                     if source is None:
@@ -3313,6 +3473,7 @@ class SlaveBot(commands.Bot):
                 state.playback_generation += 1
                 play_gen = state.playback_generation
                 started_at_ts = time.monotonic()
+                expected_dur = int(stream_info.get("duration") or 0)
 
                 def after_playing(
                     error: Exception | None,
@@ -3320,15 +3481,22 @@ class SlaveBot(commands.Bot):
                     _gen: int = play_gen,
                     _started: float = started_at_ts,
                     _was_seek: bool = is_seek_iter,
+                    _exp_dur: int = expected_dur,
                 ) -> None:
                     self.loop.call_soon_threadsafe(
-                        self._schedule_after_playing, _gid, _gen, error, _started, _was_seek
+                        self._schedule_after_playing,
+                        _gid,
+                        _gen,
+                        error,
+                        _started,
+                        _was_seek,
+                        _exp_dur,
                     )
 
                 try:
                     state.voice_client.play(source, after=after_playing)
                 except Exception as e:
-                    print(f"[VOICE PLAY ERROR] {e}")
+                    logger.error("[VOICE PLAY] %s", e)
                     source.keep_local_file = False
                     source.cleanup()
                     _cleanup_track_temp_file(stream_info)
@@ -3498,28 +3666,40 @@ async def handle_queue_tracks(
     for t in tracks:
         t["requester"] = user.display_name
 
+    async with state.lock:
+        added_count, skipped_count = enqueue_tracks_capped(
+            state, tracks, play_next_flag=play_next_flag
+        )
+        q_size = len(state.queue)
+
+    if added_count == 0:
+        return (
+            f"⚠️ The playlist is full (`{MAX_QUEUE_SIZE}` tracks max). "
+            "Use `/slave clear` or `/slave remove` to free up space first.",
+            None,
+            None,
+        )
+
+    cap_note = f" *(skipped {skipped_count} due to {MAX_QUEUE_SIZE}-track queue cap)*" if skipped_count else ""
+
     if play_next_flag:
-        for t in reversed(tracks):
-            state.queue.appendleft(t)
-        if len(tracks) == 1:
+        if added_count == 1:
             t = tracks[0]
             badge = format_source_badge(t.get("source", "YouTube"))
             dur = format_seconds(t.get("duration"))
-            msg = f"⏭️ Queued **[{badge}] {t['title']}** `[{dur}]` at **#1 (Up Next)**!"
+            msg = f"⏭️ Queued **[{badge}] {t['title']}** `[{dur}]` at **#1 (Up Next)**!{cap_note}"
         else:
             badge = format_source_badge(tracks[0].get("source", "YouTube"))
-            msg = f"⏭️ Inserted **{len(tracks)} tracks** from **{badge}** at the front of the playlist!"
+            msg = f"⏭️ Inserted **{added_count} tracks** from **{badge}** at the front of the playlist!{cap_note}"
     else:
-        for t in tracks:
-            state.queue.append(t)
-        if len(tracks) == 1:
+        if added_count == 1:
             t = tracks[0]
             badge = format_source_badge(t.get("source", "YouTube"))
             dur = format_seconds(t.get("duration"))
-            msg = f"✅ Added **[{badge}] {t['title']}** `[{dur}]` to the playlist (`#{len(state.queue)}`)."
+            msg = f"✅ Added **[{badge}] {t['title']}** `[{dur}]` to the playlist (`#{q_size}`).{cap_note}"
         else:
             badge = format_source_badge(tracks[0].get("source", "YouTube"))
-            msg = f"📜 Added **{len(tracks)} tracks** from **{badge}** to the playlist."
+            msg = f"📜 Added **{added_count} tracks** from **{badge}** to the playlist.{cap_note}"
 
     save_active_session_snapshot(guild.id, state)
 
@@ -3547,9 +3727,10 @@ class SafeSlaveGroup(app_commands.Group):
             super().add_command(command, override=True)
             return
         if len(self._children) >= 25:
-            print(
-                f"[COMMAND GROUP WARN] Skipping /{self.name} {command.name} because "
-                "Discord allows a maximum of 25 subcommands per group."
+            logger.warning(
+                "[COMMAND GROUP] Skipping /%s %s because Discord allows a maximum of 25 subcommands per group.",
+                self.name,
+                command.name,
             )
             return
         super().add_command(command, override=override)
@@ -3580,7 +3761,9 @@ async def slave_play(interaction: discord.Interaction, query: str):
         interaction.guild, interaction.user, interaction.channel, query, play_next_flag=False
     )
     if embed and view:
-        await interaction.followup.send(embed=embed, view=view)
+        sent = await interaction.followup.send(embed=embed, view=view, wait=True)
+        if isinstance(view, BaseSafeView):
+            view.message = sent
     else:
         await interaction.followup.send(msg or "❌ Unexpected error.")
 
@@ -3603,7 +3786,9 @@ async def slave_playnext(interaction: discord.Interaction, query: str):
         interaction.guild, interaction.user, interaction.channel, query, play_next_flag=True
     )
     if embed and view:
-        await interaction.followup.send(embed=embed, view=view)
+        sent = await interaction.followup.send(embed=embed, view=view, wait=True)
+        if isinstance(view, BaseSafeView):
+            view.message = sent
     else:
         await interaction.followup.send(msg or "❌ Unexpected error.")
 
@@ -3620,23 +3805,28 @@ async def slave_move(interaction: discord.Interaction, from_pos: int, to_pos: in
         await interaction.response.send_message(reason, ephemeral=True)
         return
 
-    q_len = len(state.queue)
-    if q_len < 2:
-        await interaction.response.send_message("❌ Need at least 2 tracks in the playlist to move songs.", ephemeral=True)
-        return
-    if from_pos < 1 or from_pos > q_len or to_pos < 1 or to_pos > q_len:
-        await interaction.response.send_message(f"❌ Positions must be between `1` and `{q_len}`.", ephemeral=True)
-        return
-    if from_pos == to_pos:
-        await interaction.response.send_message("ℹ️ Track is already at that position.", ephemeral=True)
-        return
+    async with state.lock:
+        q_len = len(state.queue)
+        if q_len < 2:
+            await interaction.response.send_message(
+                "❌ Need at least 2 tracks in the playlist to move songs.", ephemeral=True
+            )
+            return
+        if from_pos < 1 or from_pos > q_len or to_pos < 1 or to_pos > q_len:
+            await interaction.response.send_message(
+                f"❌ Positions must be between `1` and `{q_len}`.", ephemeral=True
+            )
+            return
+        if from_pos == to_pos:
+            await interaction.response.send_message("ℹ️ Track is already at that position.", ephemeral=True)
+            return
 
-    temp = list(state.queue)
-    moved_track = temp.pop(from_pos - 1)
-    temp.insert(to_pos - 1, moved_track)
-    state.queue = deque(temp)
-    bot.trigger_pre_resolve(interaction.guild_id)
-    save_active_session_snapshot(interaction.guild_id, state)
+        temp = list(state.queue)
+        moved_track = temp.pop(from_pos - 1)
+        temp.insert(to_pos - 1, moved_track)
+        state.queue = deque(temp)
+        bot.trigger_pre_resolve(interaction.guild_id)
+        save_active_session_snapshot(interaction.guild_id, state)
 
     await interaction.response.send_message(
         f"↕️ Moved **{moved_track['title']}** from `#{from_pos}` to `#{to_pos}`!"
@@ -3653,6 +3843,10 @@ async def slave_playlist(interaction: discord.Interaction, page: int = 1):
     embed, actual_page, _ = build_playlist_embed(state, page)
     view = PlaylistPaginatorView(state, initial_page=actual_page)
     await interaction.response.send_message(embed=embed, view=view)
+    try:
+        view.message = await interaction.original_response()
+    except discord.HTTPException:
+        pass
 
 
 @slave_group.command(name="seek", description="Jump to a timestamp in the current song (e.g. 1:30 or 0:00)")
@@ -3749,27 +3943,31 @@ async def slave_removedupes(interaction: discord.Interaction):
     if not allowed:
         await interaction.response.send_message(reason, ephemeral=True)
         return
-    if not state.queue:
-        await interaction.response.send_message("📭 The playlist is empty.", ephemeral=True)
-        return
 
-    seen: set[str] = set()
-    deduped: list[dict] = []
-    removed = 0
-    for item in state.queue:
-        key = _normalize_for_match(item.get("title", "")) or item.get("url", "")
-        if key in seen:
-            _cleanup_track_temp_file(item)
-            removed += 1
-        else:
-            seen.add(key)
-            deduped.append(item)
+    async with state.lock:
+        if not state.queue:
+            await interaction.response.send_message("📭 The playlist is empty.", ephemeral=True)
+            return
 
-    state.queue = deque(deduped)
-    bot.trigger_pre_resolve(interaction.guild_id)
-    save_active_session_snapshot(interaction.guild_id, state)
+        seen: set[str] = set()
+        deduped: list[dict] = []
+        removed = 0
+        for item in state.queue:
+            key = _normalize_for_match(item.get("title", "")) or item.get("url", "")
+            if key in seen:
+                _cleanup_track_temp_file(item)
+                removed += 1
+            else:
+                seen.add(key)
+                deduped.append(item)
+
+        state.queue = deque(deduped)
+        remaining = len(state.queue)
+        bot.trigger_pre_resolve(interaction.guild_id)
+        save_active_session_snapshot(interaction.guild_id, state)
+
     await interaction.response.send_message(
-        f"🧹 Removed **{removed}** duplicate track(s). (`{len(state.queue)}` tracks remaining)"
+        f"🧹 Removed **{removed}** duplicate track(s). (`{remaining}` tracks remaining)"
     )
 
 
@@ -3836,13 +4034,7 @@ async def slave_save(interaction: discord.Interaction, name: str):
                 "📭 No saved playlists on this server yet. Save one with `/slave save [name]`!"
             )
             return
-        lines = [f"• **`{p_name}`** — `{len(tracks)} track(s)`" for p_name, tracks in guild_pl.items()]
-        embed = discord.Embed(
-            title="💾 Saved Server Playlists",
-            description="\n".join(lines),
-            color=discord.Color.blurple(),
-        )
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=build_saved_playlists_embed(guild_pl))
         return
 
     if not clean_name or not _PLAYLIST_NAME_RE.fullmatch(clean_name):
@@ -3858,6 +4050,14 @@ async def slave_save(interaction: discord.Interaction, name: str):
         await interaction.response.send_message(reason, ephemeral=True)
         return
 
+    if clean_name not in guild_pl and len(guild_pl) >= MAX_SAVED_PLAYLISTS_PER_GUILD:
+        await interaction.response.send_message(
+            f"⚠️ This server already has the maximum `{MAX_SAVED_PLAYLISTS_PER_GUILD}` saved playlists. "
+            "Delete one with `/slave deletesaved` or overwrite an existing name.",
+            ephemeral=True,
+        )
+        return
+
     tracks_to_save: list[dict] = []
     if state.current:
         tracks_to_save.append(_serialize_track_for_storage(state.current))
@@ -3868,11 +4068,11 @@ async def slave_save(interaction: discord.Interaction, name: str):
         await interaction.response.send_message("❌ Nothing is playing or queued to save.", ephemeral=True)
         return
 
-    guild_pl[clean_name] = tracks_to_save
+    guild_pl[clean_name] = tracks_to_save[:MAX_QUEUE_SIZE]
     await _save_persistent_data_async(data)
 
     await interaction.response.send_message(
-        f"💾 Saved playlist **`{clean_name}`** with **{len(tracks_to_save)} track(s)**! "
+        f"💾 Saved playlist **`{clean_name}`** with **{len(guild_pl[clean_name])} track(s)**! "
         f"Load it anytime with `/slave load {clean_name}` (or view all with `/slave save list`)."
     )
 
@@ -3894,13 +4094,7 @@ async def slave_load(interaction: discord.Interaction, name: str):
                 "📭 No saved playlists on this server yet. Save one with `/slave save [name]`!"
             )
             return
-        lines = [f"• **`{p_name}`** — `{len(tracks)} track(s)`" for p_name, tracks in guild_pl.items()]
-        embed = discord.Embed(
-            title="💾 Saved Server Playlists",
-            description="\n".join(lines),
-            color=discord.Color.blurple(),
-        )
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=build_saved_playlists_embed(guild_pl))
         return
 
     state = bot.get_guild_state(interaction.guild_id)
@@ -3910,7 +4104,7 @@ async def slave_load(interaction: discord.Interaction, name: str):
         return
 
     if clean_name not in guild_pl:
-        available = ", ".join(f"`{k}`" for k in guild_pl) or "*None saved yet*"
+        available = ", ".join(f"`{k}`" for k in list(guild_pl)[:15]) or "*None saved yet*"
         await interaction.response.send_message(
             f"❌ Saved playlist **`{clean_name}`** not found. Available playlists: {available}",
             ephemeral=True,
@@ -3927,14 +4121,25 @@ async def slave_load(interaction: discord.Interaction, name: str):
 
     state.text_channel = interaction.channel
     state.consecutive_failures = 0
+    prepared = []
     for t in saved_tracks:
         copy_t = dict(t)
         copy_t["requester"] = interaction.user.display_name
-        state.queue.append(copy_t)
+        prepared.append(copy_t)
 
+    async with state.lock:
+        added_count, skipped_count = enqueue_tracks_capped(state, prepared)
+
+    if added_count == 0:
+        await interaction.followup.send(
+            f"⚠️ The playlist is full (`{MAX_QUEUE_SIZE}` tracks max).", ephemeral=True
+        )
+        return
+
+    cap_note = f" *(skipped {skipped_count} due to {MAX_QUEUE_SIZE}-track cap)*" if skipped_count else ""
     save_active_session_snapshot(interaction.guild_id, state)
     await interaction.followup.send(
-        f"📂 Loaded **{len(saved_tracks)} track(s)** from saved playlist **`{clean_name}`**!"
+        f"📂 Loaded **{added_count} track(s)** from saved playlist **`{clean_name}`**!{cap_note}"
     )
     if not state.voice_client.is_playing() and not state.voice_client.is_paused():
         await bot.play_next(interaction.guild_id)
@@ -3963,13 +4168,13 @@ async def slave_deletesaved(interaction: discord.Interaction, name: str):
     await interaction.response.send_message(f"🗑️ Deleted saved playlist **`{clean_name}`**.")
 
 
-@slave_group.command(name="like", description="Heart/save the currently playing song to your personal favorites")
+@slave_group.command(name="like", description="Toggle heart/save on the currently playing song in your favorites")
 async def slave_like(interaction: discord.Interaction):
     state = bot.get_guild_state(interaction.guild_id)
     if not state.current:
         await interaction.response.send_message("❌ Nothing is playing right now to like.", ephemeral=True)
         return
-    _, msg = save_liked_track_for_user(interaction.user.id, state.current)
+    _, msg = toggle_liked_track_for_user(interaction.user.id, state.current)
     await interaction.response.send_message(msg, ephemeral=True)
 
 
@@ -3999,14 +4204,25 @@ async def slave_playlikes(interaction: discord.Interaction):
 
     state.text_channel = interaction.channel
     state.consecutive_failures = 0
+    prepared = []
     for t in user_likes:
         copy_t = dict(t)
         copy_t["requester"] = interaction.user.display_name
-        state.queue.append(copy_t)
+        prepared.append(copy_t)
 
+    async with state.lock:
+        added_count, skipped_count = enqueue_tracks_capped(state, prepared)
+
+    if added_count == 0:
+        await interaction.followup.send(
+            f"⚠️ The playlist is full (`{MAX_QUEUE_SIZE}` tracks max).", ephemeral=True
+        )
+        return
+
+    cap_note = f" *(skipped {skipped_count} due to {MAX_QUEUE_SIZE}-track cap)*" if skipped_count else ""
     save_active_session_snapshot(interaction.guild_id, state)
     await interaction.followup.send(
-        f"❤️ Queued **{len(user_likes)}** song(s) from **{interaction.user.display_name}**'s liked tracks!"
+        f"❤️ Queued **{added_count}** song(s) from **{interaction.user.display_name}**'s liked tracks!{cap_note}"
     )
     if not state.voice_client.is_playing() and not state.voice_client.is_paused():
         await bot.play_next(interaction.guild_id)
@@ -4021,13 +4237,14 @@ async def slave_clear(interaction: discord.Interaction):
     if not allowed:
         await interaction.response.send_message(reason, ephemeral=True)
         return
-    if state.pre_resolve_task and not state.pre_resolve_task.done():
-        state.pre_resolve_task.cancel()
-    count = len(state.queue)
-    for t in state.queue:
-        _cleanup_track_temp_file(t)
-    state.queue.clear()
-    save_active_session_snapshot(interaction.guild_id, state)
+    async with state.lock:
+        if state.pre_resolve_task and not state.pre_resolve_task.done():
+            state.pre_resolve_task.cancel()
+        count = len(state.queue)
+        for t in state.queue:
+            _cleanup_track_temp_file(t)
+        state.queue.clear()
+        save_active_session_snapshot(interaction.guild_id, state)
     await interaction.response.send_message(f"🗑️ Cleared **{count}** upcoming track(s) from the playlist.")
 
 
@@ -4038,15 +4255,19 @@ async def slave_shuffle(interaction: discord.Interaction):
     if not allowed:
         await interaction.response.send_message(reason, ephemeral=True)
         return
-    if len(state.queue) < 2:
-        await interaction.response.send_message("❌ Need at least 2 tracks in the playlist to shuffle.", ephemeral=True)
-        return
-    temp = list(state.queue)
-    random.shuffle(temp)
-    state.queue = deque(temp)
-    bot.trigger_pre_resolve(interaction.guild_id)
-    save_active_session_snapshot(interaction.guild_id, state)
-    await interaction.response.send_message(f"🔀 Shuffled **{len(state.queue)}** tracks in the playlist!")
+    async with state.lock:
+        if len(state.queue) < 2:
+            await interaction.response.send_message(
+                "❌ Need at least 2 tracks in the playlist to shuffle.", ephemeral=True
+            )
+            return
+        temp = list(state.queue)
+        random.shuffle(temp)
+        state.queue = deque(temp)
+        total = len(state.queue)
+        bot.trigger_pre_resolve(interaction.guild_id)
+        save_active_session_snapshot(interaction.guild_id, state)
+    await interaction.response.send_message(f"🔀 Shuffled **{total}** tracks in the playlist!")
 
 
 @slave_group.command(name="pause", description="Pause or resume the currently playing song")
@@ -4081,22 +4302,26 @@ async def slave_skip(interaction: discord.Interaction, position: int | None = No
         return
 
     if position is not None:
-        if position < 1 or position > len(state.queue):
-            await interaction.response.send_message(
-                f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}.", ephemeral=True
+        async with state.lock:
+            if position < 1 or position > len(state.queue):
+                await interaction.response.send_message(
+                    f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}.", ephemeral=True
+                )
+                return
+            for _ in range(position - 1):
+                discarded = state.queue.popleft()
+                _cleanup_track_temp_file(discarded)
+            target = state.queue[0]["title"]
+            state.consecutive_failures = 0
+            state.user_skipped = True
+            should_stop = bool(
+                state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused())
             )
-            return
-        for _ in range(position - 1):
-            discarded = state.queue.popleft()
-            _cleanup_track_temp_file(discarded)
-        target = state.queue[0]["title"]
-        state.consecutive_failures = 0
-        state.user_skipped = True
-        if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
-            if isinstance(state.voice_client.source, BufferedOpusSource):
-                state.voice_client.source.keep_local_file = False
-            state.voice_client.stop()
-        else:
+            if should_stop:
+                if isinstance(state.voice_client.source, BufferedOpusSource):
+                    state.voice_client.source.keep_local_file = False
+                state.voice_client.stop()
+        if not should_stop:
             await bot.play_next(interaction.guild_id)
         await interaction.response.send_message(f"⏭️ Jumped to **#{position}: {target}**!")
         return
@@ -4120,17 +4345,18 @@ async def slave_remove(interaction: discord.Interaction, position: int):
     if not allowed:
         await interaction.response.send_message(reason, ephemeral=True)
         return
-    if position < 1 or position > len(state.queue):
-        await interaction.response.send_message(
-            f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}.", ephemeral=True
-        )
-        return
-    temp = list(state.queue)
-    removed = temp.pop(position - 1)
-    _cleanup_track_temp_file(removed)
-    state.queue = deque(temp)
-    bot.trigger_pre_resolve(interaction.guild_id)
-    save_active_session_snapshot(interaction.guild_id, state)
+    async with state.lock:
+        if position < 1 or position > len(state.queue):
+            await interaction.response.send_message(
+                f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}.", ephemeral=True
+            )
+            return
+        temp = list(state.queue)
+        removed = temp.pop(position - 1)
+        _cleanup_track_temp_file(removed)
+        state.queue = deque(temp)
+        bot.trigger_pre_resolve(interaction.guild_id)
+        save_active_session_snapshot(interaction.guild_id, state)
     await interaction.response.send_message(f"🗑️ Removed **#{position}: {removed['title']}** from the playlist.")
 
 
@@ -4170,11 +4396,12 @@ async def slave_volume(interaction: discord.Interaction, level: int):
     if level < 1 or level > 200:
         await interaction.response.send_message("❌ Please choose a volume between 1 and 200.", ephemeral=True)
         return
+    await interaction.response.defer()
     state.volume = level / 100.0
     save_active_session_snapshot(interaction.guild_id, state)
-    await interaction.response.send_message(
-        f"🔊 Volume set to **{level}%** *(applies to the next track or `/slave seek`)*."
-    )
+    applied_now = await bot.apply_live_audio_setting(interaction.guild_id)
+    timing_note = "*(applied immediately!)*" if applied_now else "*(applies to the next track or `/slave seek`)*"
+    await interaction.followup.send(f"🔊 Volume set to **{level}%** {timing_note}.")
 
 
 @slave_group.command(name="nowplaying", description="Show the rich Now Playing card with progress bar & controls")
@@ -4190,7 +4417,7 @@ async def slave_nowplaying(interaction: discord.Interaction):
     try:
         state.last_np_message = await interaction.original_response()
     except discord.HTTPException as e:
-        print(f"[NP CARD WARN] Could not fetch original response: {e}")
+        logger.warning(f"[NP CARD WARN] Could not fetch original response: {e}")
 
 
 @slave_group.command(name="stop", description="Stop playback, clear the playlist, and leave voice")
@@ -4280,7 +4507,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     """Global slash command error handler so unexpected failures reply cleanly instead of hanging."""
     orig = getattr(error, "original", error)
     cmd_name = getattr(interaction.command, "qualified_name", "unknown")
-    print(f"[APP COMMAND ERROR] /{cmd_name}: {orig!r}")
+    logger.error(f"[APP COMMAND ERROR] /{cmd_name}: {orig!r}")
 
     if isinstance(error, app_commands.NoPrivateMessage):
         msg = "❌ Music commands can only be used inside a server."
@@ -4308,6 +4535,18 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # CHAT FALLBACK: ALLOWS "/slave ..." OR "!slave ..." IN TEXT CHAT
 # =====================================================================
 _TEXT_PREFIX_RE = re.compile(r"^[!/]slave(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+async def _safe_edit(msg: discord.Message, channel: discord.abc.Messageable, **kwargs) -> discord.Message | None:
+    """Safely edits a status message, falling back to sending a new message if it was deleted."""
+    try:
+        return await msg.edit(**kwargs)
+    except discord.HTTPException:
+        try:
+            return await channel.send(**kwargs)
+        except discord.HTTPException as e:
+            logger.warning("[MESSAGE EDIT] Could not update or resend status message: %s", e)
+            return None
 
 
 @bot.event
@@ -4341,7 +4580,7 @@ async def on_message(message: discord.Message):
         else:
             embed, actual_page, _ = build_playlist_embed(state, page)
             view = PlaylistPaginatorView(state, initial_page=actual_page)
-            await message.channel.send(embed=embed, view=view)
+            view.message = await message.channel.send(embed=embed, view=view)
         return
 
     if sub in ("nowplaying", "np"):
@@ -4370,45 +4609,57 @@ async def on_message(message: discord.Message):
             await message.channel.send(embed=emb)
         return
 
+    if sub == "like":
+        if not state.current:
+            await message.channel.send("❌ Nothing is playing right now to like.")
+        else:
+            _, msg = toggle_liked_track_for_user(message.author.id, state.current)
+            await message.channel.send(msg)
+        return
+
     allowed, reason = check_voice_permission(message.author, state)
     if not allowed:
         await message.channel.send(reason)
         return
 
     if sub == "clear":
-        if state.pre_resolve_task and not state.pre_resolve_task.done():
-            state.pre_resolve_task.cancel()
-        count = len(state.queue)
-        for t in state.queue:
-            _cleanup_track_temp_file(t)
-        state.queue.clear()
-        save_active_session_snapshot(message.guild.id, state)
+        async with state.lock:
+            if state.pre_resolve_task and not state.pre_resolve_task.done():
+                state.pre_resolve_task.cancel()
+            count = len(state.queue)
+            for t in state.queue:
+                _cleanup_track_temp_file(t)
+            state.queue.clear()
+            save_active_session_snapshot(message.guild.id, state)
         await message.channel.send(f"🗑️ Cleared **{count}** track(s) from the playlist.")
     elif sub == "shuffle":
-        if len(state.queue) < 2:
-            await message.channel.send("❌ Need at least 2 tracks in the playlist to shuffle.")
-        else:
+        async with state.lock:
+            if len(state.queue) < 2:
+                await message.channel.send("❌ Need at least 2 tracks in the playlist to shuffle.")
+                return
             temp = list(state.queue)
             random.shuffle(temp)
             state.queue = deque(temp)
+            total = len(state.queue)
             bot.trigger_pre_resolve(message.guild.id)
             save_active_session_snapshot(message.guild.id, state)
-            await message.channel.send(f"🔀 Shuffled **{len(state.queue)}** tracks!")
+        await message.channel.send(f"🔀 Shuffled **{total}** tracks!")
     elif sub == "removedupes":
-        seen: set[str] = set()
-        deduped = []
-        removed = 0
-        for it in state.queue:
-            k = _normalize_for_match(it.get("title", "")) or it.get("url", "")
-            if k in seen:
-                _cleanup_track_temp_file(it)
-                removed += 1
-            else:
-                seen.add(k)
-                deduped.append(it)
-        state.queue = deque(deduped)
-        bot.trigger_pre_resolve(message.guild.id)
-        save_active_session_snapshot(message.guild.id, state)
+        async with state.lock:
+            seen: set[str] = set()
+            deduped = []
+            removed = 0
+            for it in state.queue:
+                k = _normalize_for_match(it.get("title", "")) or it.get("url", "")
+                if k in seen:
+                    _cleanup_track_temp_file(it)
+                    removed += 1
+                else:
+                    seen.add(k)
+                    deduped.append(it)
+            state.queue = deque(deduped)
+            bot.trigger_pre_resolve(message.guild.id)
+            save_active_session_snapshot(message.guild.id, state)
         await message.channel.send(f"🧹 Removed **{removed}** duplicate track(s).")
     elif sub == "autoplay":
         state.autoplay = not state.autoplay
@@ -4417,9 +4668,10 @@ async def on_message(message: discord.Message):
     elif sub in ("normalize", "norm"):
         state.normalize_audio = not state.normalize_audio
         save_active_session_snapshot(message.guild.id, state)
+        applied_now = await bot.apply_live_audio_setting(message.guild.id)
+        timing_note = "*(applied immediately!)*" if applied_now else "*(applies to the next track or `/slave seek`)*"
         await message.channel.send(
-            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** "
-            "*(applies to the next track or `/slave seek`)*."
+            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** {timing_note}."
         )
     elif sub == "restore":
         _, msg = await bot.restore_guild_session(message.guild, message.author, message.channel)
@@ -4482,24 +4734,28 @@ async def on_message(message: discord.Message):
     elif sub == "skip":
         if arg and arg.isdigit():
             position = int(arg)
-            if position < 1 or position > len(state.queue):
-                await message.channel.send(
-                    f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}."
-                )
-            else:
+            async with state.lock:
+                if position < 1 or position > len(state.queue):
+                    await message.channel.send(
+                        f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}."
+                    )
+                    return
                 for _ in range(position - 1):
                     discarded = state.queue.popleft()
                     _cleanup_track_temp_file(discarded)
                 target = state.queue[0]["title"]
                 state.consecutive_failures = 0
                 state.user_skipped = True
-                if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
+                should_stop = bool(
+                    state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused())
+                )
+                if should_stop:
                     if isinstance(state.voice_client.source, BufferedOpusSource):
                         state.voice_client.source.keep_local_file = False
                     state.voice_client.stop()
-                else:
-                    await bot.play_next(message.guild.id)
-                await message.channel.send(f"⏭️ Jumped to **#{position}: {target}**!")
+            if not should_stop:
+                await bot.play_next(message.guild.id)
+            await message.channel.send(f"⏭️ Jumped to **#{position}: {target}**!")
         elif state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
             state.user_skipped = True
             if isinstance(state.voice_client.source, BufferedOpusSource):
@@ -4513,17 +4769,19 @@ async def on_message(message: discord.Message):
         nums = arg.split()
         if len(nums) == 2 and nums[0].isdigit() and nums[1].isdigit():
             f_pos, t_pos = int(nums[0]), int(nums[1])
-            q_len = len(state.queue)
-            if 1 <= f_pos <= q_len and 1 <= t_pos <= q_len:
-                temp = list(state.queue)
-                mv = temp.pop(f_pos - 1)
-                temp.insert(t_pos - 1, mv)
-                state.queue = deque(temp)
-                bot.trigger_pre_resolve(message.guild.id)
-                save_active_session_snapshot(message.guild.id, state)
-                await message.channel.send(f"↕️ Moved **{mv['title']}** from `#{f_pos}` to `#{t_pos}`!")
-            else:
-                await message.channel.send(f"❌ Positions must be between `1` and `{q_len}`.")
+            async with state.lock:
+                q_len = len(state.queue)
+                if 1 <= f_pos <= q_len and 1 <= t_pos <= q_len:
+                    temp = list(state.queue)
+                    mv = temp.pop(f_pos - 1)
+                    temp.insert(t_pos - 1, mv)
+                    state.queue = deque(temp)
+                    bot.trigger_pre_resolve(message.guild.id)
+                    save_active_session_snapshot(message.guild.id, state)
+                    moved_msg = f"↕️ Moved **{mv['title']}** from `#{f_pos}` to `#{t_pos}`!"
+                else:
+                    moved_msg = f"❌ Positions must be between `1` and `{q_len}`."
+            await message.channel.send(moved_msg)
         else:
             await message.channel.send("❌ Usage: `!slave move <from_pos> <to_pos>` (e.g. `!slave move 8 1`).")
     elif sub == "playnext" and arg:
@@ -4532,9 +4790,11 @@ async def on_message(message: discord.Message):
             message.guild, message.author, message.channel, arg, play_next_flag=True
         )
         if embed and view:
-            await status.edit(content=None, embed=embed, view=view)
+            edited = await _safe_edit(status, message.channel, content=None, embed=embed, view=view)
+            if isinstance(view, BaseSafeView):
+                view.message = edited
         else:
-            await status.edit(content=msg)
+            await _safe_edit(status, message.channel, content=msg)
     else:
         query = arg if (sub == "play" and arg) else remainder
         status = await message.channel.send(f"🔎 Searching for `{query}`...")
@@ -4542,17 +4802,23 @@ async def on_message(message: discord.Message):
             message.guild, message.author, message.channel, query, play_next_flag=False
         )
         if embed and view:
-            await status.edit(content=None, embed=embed, view=view)
+            edited = await _safe_edit(status, message.channel, content=None, embed=embed, view=view)
+            if isinstance(view, BaseSafeView):
+                view.message = edited
         else:
-            await status.edit(content=msg)
+            await _safe_edit(status, message.channel, content=msg)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
     active_token = resolve_discord_token()
-    if not active_token or active_token == "YOUR_DISCORD_BOT_TOKEN_HERE":
-        print(
-            f"ERROR: No Discord token found! Set the DISCORD_TOKEN environment variable "
-            f"or save your token in {TOKEN_FILE_PATH}."
+    if not active_token:
+        logger.error(
+            "No Discord token found! Set the DISCORD_TOKEN environment variable or save your token in %s.",
+            TOKEN_FILE_PATH,
         )
         sys.exit(1)
     bot.run(active_token)

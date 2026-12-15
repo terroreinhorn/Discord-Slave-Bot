@@ -67,14 +67,14 @@
 | `/slave save [name]` | Save the current song + queue as a server playlist (or `list` to view all — open to everyone) | 🔒 Voice Only (`list`: 🌍) |
 | `/slave load [name]` | Load a saved server playlist (with live name autocomplete, or `list` to view all — open to everyone) | 🔒 Voice Only (`list`: 🌍) |
 | `/slave deletesaved [name]` | Delete a saved server playlist (with live name autocomplete) | 🔒 Voice Only |
-| `/slave like` | Save the currently playing song to your personal favorites list | 🌍 Everyone |
+| `/slave like` | Toggle heart/save (like or unlike) the currently playing song in your favorites | 🌍 Everyone |
 | `/slave playlikes` | Queue all songs from your personal liked tracks list | 🔒 Voice Only |
 | `/slave lyrics [song]` | Fetch full song lyrics via LRCLIB for the current track or any search query | 🌍 Everyone |
 | `/slave clear` | Clear all upcoming tracks from the playlist while keeping the current song playing | 🔒 Voice Only |
 | `/slave shuffle` | Randomly shuffle all upcoming tracks in the playlist | 🔒 Voice Only |
 | `/slave pause` | Toggle pause/resume on the current track | 🔒 Voice Only |
 | `/slave loop [off \| track \| queue]` | Loop the current song (`track`), the whole playlist (`queue`), or turn loop `off` | 🔒 Voice Only |
-| `/slave volume [1-200]` | Set playback volume from `1%` to `200%` | 🔒 Voice Only |
+| `/slave volume [1-200]` | Set playback volume from `1%` to `200%` (applies immediately on locally cached tracks) | 🔒 Voice Only |
 | `/slave stop` | Stop playback, clear the playlist, and disconnect from voice | 🔒 Voice Only |
 | `/slave help` | Show the complete command list and current version inside Discord | 🌍 Everyone |
 

@@ -137,10 +137,7 @@ source ~/.bashrc
 
 ## Step 8: How to Push Changes to GitHub (`git push`)
 
-1. **Make sure your real token is in `token.txt`** and Line 35 of `slave_bot.py` still says:
-   ```python
-   DISCORD_TOKEN = "YOUR_DISCORD_BOT_TOKEN_HERE"
-   ```
+1. **Make sure your real token stays in `token.txt` (or `DISCORD_TOKEN` env var)** — `token.txt` is git-ignored and `slave_bot.py` no longer has an inline token placeholder.
 2. **Log in to GitHub CLI once (if you haven't already):**
    ```bash
    gh auth login
