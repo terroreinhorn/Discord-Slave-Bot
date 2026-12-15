@@ -6,6 +6,7 @@ BOT_VERSION = "v2.2.2"
 import asyncio
 import base64
 from collections import deque
+import copy
 import difflib
 import glob
 import html as html_lib
@@ -15,6 +16,7 @@ import os
 import queue
 import random
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -59,20 +61,90 @@ def resolve_discord_token() -> str:
     return DISCORD_TOKEN.strip()
 
 
-# Optional Spotify Developer credentials (leave empty "" to use automatic zero-config mode)
-SPOTIFY_CLIENT_ID = ""
-SPOTIFY_CLIENT_SECRET = ""
+# Optional Spotify Developer credentials (prefer env vars; leave empty to use zero-config mode)
+SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
+SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
 
 # Persistent JSON file for saved playlists, personal likes, and crash-recovery sessions
 DATA_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slave_data.json")
 
 # Temporary directory for local audio caching (eliminates mid-song network stuttering & HTTP 403)
-TEMP_CACHE_DIR = os.path.join(tempfile.gettempdir(), "slave_audio_cache")
-os.makedirs(TEMP_CACHE_DIR, exist_ok=True)
+_CACHE_BASE_DIR = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+_CACHE_UID_SUFFIX = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+TEMP_CACHE_DIR = os.path.join(_CACHE_BASE_DIR, f"slave_audio_cache{_CACHE_UID_SUFFIX}")
+os.makedirs(TEMP_CACHE_DIR, mode=0o700, exist_ok=True)
+try:
+    os.chmod(TEMP_CACHE_DIR, 0o700)
+except OSError:
+    pass
 
-# Fast TTL cache for live slash-command autocomplete and instant search resolution
+# Fast bounded, thread-safe TTL cache for live slash-command autocomplete and instant search resolution
 _AUTOCOMPLETE_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _AUTOCOMPLETE_CACHE_TTL = 180.0  # 3 minutes
+_AUTOCOMPLETE_CACHE_MAX_SIZE = 256
+_AUTOCOMPLETE_CACHE_LOCK = threading.Lock()
+
+# Maximum size for local audio downloads & HTTP text/JSON responses
+MAX_LOCAL_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
+MAX_HTTP_TEXT_BYTES = 2 * 1024 * 1024     # 2 MB cap for HTML/API text fetches
+MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024     # 4 MB cap for InnerTube JSON responses
+
+# Allowed external media hosts for direct URL playback (prevents SSRF / arbitrary LAN fetches)
+_YOUTUBE_DOMAINS = ("youtube.com", "youtu.be")
+_SPOTIFY_DOMAINS = ("spotify.com", "spotify.link", "spoti.fi")
+_ALLOWED_MEDIA_DOMAINS = _YOUTUBE_DOMAINS + _SPOTIFY_DOMAINS + ("soundcloud.com",)
+
+
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    """Returns True if `host` equals or is a subdomain of any domain in `domains`."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def _is_allowed_media_url(raw_url: str) -> tuple[bool, str]:
+    """Validates that a user-supplied URL uses http(s) and points to an allowed media host."""
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except ValueError:
+        return False, ""
+    if parsed.scheme not in ("http", "https"):
+        return False, ""
+    host = (parsed.hostname or "").lower()
+    if not _host_matches(host, _ALLOWED_MEDIA_DOMAINS):
+        return False, host
+    return True, host
+
+
+def _autocomplete_cache_get(cache_key: str) -> list[dict] | None:
+    now = time.monotonic()
+    with _AUTOCOMPLETE_CACHE_LOCK:
+        cached = _AUTOCOMPLETE_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _AUTOCOMPLETE_CACHE_TTL:
+            return [dict(item) for item in cached[1]]
+        if cached:
+            _AUTOCOMPLETE_CACHE.pop(cache_key, None)
+    return None
+
+
+def _autocomplete_cache_set(cache_key: str, items: list[dict], extra_title_entries: bool = False) -> None:
+    now = time.monotonic()
+    with _AUTOCOMPLETE_CACHE_LOCK:
+        if len(_AUTOCOMPLETE_CACHE) >= _AUTOCOMPLETE_CACHE_MAX_SIZE:
+            expired = [k for k, (ts, _) in _AUTOCOMPLETE_CACHE.items() if (now - ts) >= _AUTOCOMPLETE_CACHE_TTL]
+            for k in expired:
+                _AUTOCOMPLETE_CACHE.pop(k, None)
+            while len(_AUTOCOMPLETE_CACHE) >= _AUTOCOMPLETE_CACHE_MAX_SIZE:
+                oldest_key = min(_AUTOCOMPLETE_CACHE, key=lambda k: _AUTOCOMPLETE_CACHE[k][0])
+                _AUTOCOMPLETE_CACHE.pop(oldest_key, None)
+        _AUTOCOMPLETE_CACHE[cache_key] = (now, [dict(r) for r in items])
+        if extra_title_entries:
+            for r in items:
+                title_key = f"{r['title'].lower()}::6"
+                if title_key not in _AUTOCOMPLETE_CACHE and len(_AUTOCOMPLETE_CACHE) < _AUTOCOMPLETE_CACHE_MAX_SIZE:
+                    _AUTOCOMPLETE_CACHE[title_key] = (now, [dict(r)])
+
 
 # Options for extracting dedicated playlist URLs (/playlist?list=...)
 YTDL_FLAT_OPTS = {
@@ -82,6 +154,7 @@ YTDL_FLAT_OPTS = {
     "no_warnings": True,
     "ignoreerrors": True,
     "default_search": "ytsearch",
+    "socket_timeout": 15,
 }
 
 # Options for extracting a single song URL (strictly blocks playlists/mixes)
@@ -91,6 +164,7 @@ YTDL_SINGLE_OPTS = {
     "quiet": True,
     "no_warnings": True,
     "ignoreerrors": True,
+    "socket_timeout": 15,
 }
 
 # Options for fallback yt-dlp searches
@@ -101,6 +175,7 @@ YTDL_SEARCH_OPTS = {
     "no_warnings": True,
     "ignoreerrors": True,
     "default_search": "ytsearch",
+    "socket_timeout": 15,
 }
 
 # Primary stream extraction options (used for long mixes >15m or live streams)
@@ -113,6 +188,7 @@ YTDL_STREAM_OPTS = {
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "js_runtimes": {"deno": {}, "node": {}},
+    "socket_timeout": 15,
 }
 
 # Fallback stream extraction options using alternative YouTube clients
@@ -125,6 +201,7 @@ YTDL_FALLBACK_STREAM_OPTS = {
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "js_runtimes": {"deno": {}, "node": {}},
+    "socket_timeout": 15,
     "extractor_args": {
         "youtube": {
             "player_client": ["web_embedded", "ios", "mweb", "tv"],
@@ -135,19 +212,14 @@ YTDL_FALLBACK_STREAM_OPTS = {
 FFMPEG_HTTP_RECONNECT_OPTS = (
     "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
     "-reconnect_on_http_error 4xx,5xx -reconnect_delay_max 5 "
-    "-thread_queue_size 4096 -nostdin"
+    "-thread_queue_size 4096"
 )
-
-ytdl_flat = yt_dlp.YoutubeDL(YTDL_FLAT_OPTS)
-ytdl_single = yt_dlp.YoutubeDL(YTDL_SINGLE_OPTS)
-ytdl_search = yt_dlp.YoutubeDL(YTDL_SEARCH_OPTS)
-ytdl_stream = yt_dlp.YoutubeDL(YTDL_STREAM_OPTS)
-ytdl_fallback_stream = yt_dlp.YoutubeDL(YTDL_FALLBACK_STREAM_OPTS)
 
 SPOTIFY_URL_RE = re.compile(
     r"open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?(?:embed/)?(track|playlist|album|artist)/([A-Za-z0-9]{22})"
 )
 _spotify_token_cache: dict[str, float | str] = {"token": "", "expires_at": 0.0}
+_SPOTIFY_TOKEN_LOCK = threading.Lock()
 _HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -174,31 +246,108 @@ _TITLE_NOISE_RE = re.compile(
 # =====================================================================
 # PERSISTENT DATA STORAGE (PLAYLISTS, LIKES & CRASH-RECOVERY SESSIONS)
 # =====================================================================
-def _load_persistent_data() -> dict:
-    """Loads saved server playlists, user liked tracks, and active sessions from slave_data.json."""
+_STORAGE_LOCK = threading.Lock()
+_PERSISTENT_DATA_CACHE: dict | None = None
+_PERSISTENT_DATA_LOADED_PATH: str | None = None
+
+
+def _empty_persistent_data() -> dict:
+    return {"playlists": {}, "likes": {}, "sessions": {}}
+
+
+def _backup_corrupt_data_file(path: str) -> None:
+    """Preserves a corrupt slave_data.json before resetting so playlists/likes are recoverable."""
+    backup_path = f"{path}.corrupt.{int(time.time())}"
+    try:
+        shutil.copy2(path, backup_path)
+        print(f"[STORAGE WARN] Backed up corrupt data file to {backup_path}")
+    except OSError as e:
+        print(f"[STORAGE WARN] Could not back up corrupt {path}: {e}")
+
+
+def _load_persistent_data_locked() -> dict:
+    """Loads persistent data into the in-memory cache (caller must hold _STORAGE_LOCK)."""
+    global _PERSISTENT_DATA_CACHE, _PERSISTENT_DATA_LOADED_PATH
+    if _PERSISTENT_DATA_CACHE is not None and _PERSISTENT_DATA_LOADED_PATH == DATA_FILE_PATH:
+        return _PERSISTENT_DATA_CACHE
+
+    _PERSISTENT_DATA_LOADED_PATH = DATA_FILE_PATH
     if not os.path.exists(DATA_FILE_PATH):
-        return {"playlists": {}, "likes": {}, "sessions": {}}
+        _PERSISTENT_DATA_CACHE = _empty_persistent_data()
+        return _PERSISTENT_DATA_CACHE
+
     try:
         with open(DATA_FILE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-            if not isinstance(data, dict):
-                return {"playlists": {}, "likes": {}, "sessions": {}}
-            data.setdefault("playlists", {})
-            data.setdefault("likes", {})
-            data.setdefault("sessions", {})
-            return data
+        if not isinstance(data, dict):
+            _backup_corrupt_data_file(DATA_FILE_PATH)
+            _PERSISTENT_DATA_CACHE = _empty_persistent_data()
+            return _PERSISTENT_DATA_CACHE
+        data.setdefault("playlists", {})
+        data.setdefault("likes", {})
+        data.setdefault("sessions", {})
+        _PERSISTENT_DATA_CACHE = data
+        return _PERSISTENT_DATA_CACHE
     except Exception as e:
         print(f"[STORAGE WARN] Could not load {DATA_FILE_PATH}: {e}")
-        return {"playlists": {}, "likes": {}, "sessions": {}}
+        _backup_corrupt_data_file(DATA_FILE_PATH)
+        _PERSISTENT_DATA_CACHE = _empty_persistent_data()
+        return _PERSISTENT_DATA_CACHE
+
+
+def _load_persistent_data() -> dict:
+    """Returns a deep copy of saved server playlists, likes, and active sessions (cached in memory)."""
+    with _STORAGE_LOCK:
+        return copy.deepcopy(_load_persistent_data_locked())
+
+
+def _write_json_atomic_locked(data: dict) -> None:
+    """Atomically writes `data` to DATA_FILE_PATH via temp file + fsync + os.replace."""
+    target_path = os.path.abspath(DATA_FILE_PATH)
+    parent_dir = os.path.dirname(target_path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".slave_data_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            json.dump(data, tmp_file, indent=2, ensure_ascii=False)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    except Exception as e:
+        print(f"[STORAGE WARN] Could not save {target_path}: {e}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _save_persistent_data(data: dict) -> None:
-    """Saves server playlists, user liked tracks, and active sessions to slave_data.json."""
-    try:
-        with open(DATA_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"[STORAGE WARN] Could not save {DATA_FILE_PATH}: {e}")
+    """Updates the in-memory cache and atomically persists slave_data.json to disk."""
+    global _PERSISTENT_DATA_CACHE, _PERSISTENT_DATA_LOADED_PATH
+    with _STORAGE_LOCK:
+        normalized = copy.deepcopy(data) if isinstance(data, dict) else _empty_persistent_data()
+        normalized.setdefault("playlists", {})
+        normalized.setdefault("likes", {})
+        normalized.setdefault("sessions", {})
+        _PERSISTENT_DATA_CACHE = normalized
+        _PERSISTENT_DATA_LOADED_PATH = DATA_FILE_PATH
+        _write_json_atomic_locked(normalized)
+
+
+async def _save_persistent_data_async(data: dict) -> None:
+    """Non-blocking wrapper that persists slave_data.json off the asyncio event loop."""
+    await asyncio.to_thread(_save_persistent_data, data)
 
 
 # =====================================================================
@@ -279,7 +428,7 @@ def extract_entry_artist(entry: dict) -> str:
 
 
 def parse_duration_str(dur_str: str | int | float | None) -> int:
-    """Converts a duration like '5:26', '1:02:15', or 326 into integer seconds."""
+    """Converts a duration like '5:26', '1:02:15', or 326 into non-negative integer seconds."""
     if dur_str is None:
         return 0
     if isinstance(dur_str, (int, float)):
@@ -288,6 +437,8 @@ def parse_duration_str(dur_str: str | int | float | None) -> int:
     if s.isdigit():
         return int(s)
     parts = s.split(":")
+    if not all(p.isdigit() for p in parts):
+        return 0
     try:
         if len(parts) == 2:
             return int(parts[0]) * 60 + int(parts[1])
@@ -296,6 +447,27 @@ def parse_duration_str(dur_str: str | int | float | None) -> int:
     except ValueError:
         pass
     return 0
+
+
+def parse_seek_timestamp(raw: str | None) -> int | None:
+    """
+    Strictly parses a user seek timestamp ('90', '0:00', '1:30', '1:02:15').
+    Returns integer seconds >= 0, or None if invalid/negative.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+", s):
+        return int(s)
+    m2 = re.fullmatch(r"(\d+):([0-5]\d)", s)
+    if m2:
+        return int(m2.group(1)) * 60 + int(m2.group(2))
+    m3 = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d)", s)
+    if m3:
+        return int(m3.group(1)) * 3600 + int(m3.group(2)) * 60 + int(m3.group(3))
+    return None
 
 
 def format_seconds(seconds: int | float | None) -> str:
@@ -342,17 +514,28 @@ def format_source_icon(source_label: str) -> str:
 # =====================================================================
 # NETWORKING, INNERTUBE (YT MUSIC & YOUTUBE), SPOTIFY & CATALOG SEARCH
 # =====================================================================
-def _http_get_text(url: str, headers: dict | None = None, timeout: float = 10.0) -> str:
-    """Performs an HTTP GET request and returns the UTF-8 response body."""
+def _http_get_text(
+    url: str,
+    headers: dict | None = None,
+    timeout: float = 10.0,
+    max_bytes: int = MAX_HTTP_TEXT_BYTES,
+) -> str:
+    """Performs an HTTP GET request and returns the UTF-8 response body (capped at `max_bytes`)."""
     merged_headers = dict(_HTTP_HEADERS)
     if headers:
         merged_headers.update(headers)
     req = urllib.request.Request(url, headers=merged_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return resp.read(max_bytes).decode("utf-8", errors="replace")
 
 
-def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = 8.0) -> dict:
+def _http_post_json(
+    url: str,
+    payload: dict,
+    headers: dict | None = None,
+    timeout: float = 8.0,
+    max_bytes: int = MAX_HTTP_JSON_BYTES,
+) -> dict:
     """Performs an HTTP POST request with a JSON payload and returns parsed JSON."""
     merged_headers = dict(_HTTP_HEADERS)
     merged_headers["Content-Type"] = "application/json"
@@ -361,7 +544,7 @@ def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeou
     raw_body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=raw_body, headers=merged_headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        return json.loads(resp.read(max_bytes).decode("utf-8", errors="replace"))
 
 
 def _walk_json_key(obj, target_key: str):
@@ -379,13 +562,12 @@ def _walk_json_key(obj, target_key: str):
 def _search_ytmusic_innertube_sync(query: str, limit: int = 8) -> list[dict]:
     """
     Directly queries YouTube Music's InnerTube API ('WEB_REMIX' client) for Songs.
-    Uses an in-memory TTL cache so live autocomplete and subsequent play commands are instant.
+    Uses a bounded, thread-safe in-memory TTL cache so live autocomplete and subsequent play commands are instant.
     """
     cache_key = f"{query.strip().lower()}::{limit}"
-    now = time.monotonic()
-    cached = _AUTOCOMPLETE_CACHE.get(cache_key)
-    if cached and (now - cached[0]) < _AUTOCOMPLETE_CACHE_TTL:
-        return [dict(item) for item in cached[1]]
+    cached = _autocomplete_cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     url = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
     headers = {
@@ -508,11 +690,7 @@ def _search_ytmusic_innertube_sync(query: str, limit: int = 8) -> list[dict]:
             break
 
     if results:
-        _AUTOCOMPLETE_CACHE[cache_key] = (now, [dict(r) for r in results])
-        for r in results:
-            title_key = f"{r['title'].lower()}::6"
-            if title_key not in _AUTOCOMPLETE_CACHE:
-                _AUTOCOMPLETE_CACHE[title_key] = (now, [dict(r)])
+        _autocomplete_cache_set(cache_key, results, extra_title_entries=True)
 
     return results
 
@@ -658,8 +836,9 @@ def _fetch_ytmusic_radio_sync(video_id: str) -> list[dict]:
 def _get_spotify_bearer_token() -> str | None:
     """Gets an official Spotify API token if SPOTIFY_CLIENT_ID/SECRET are configured."""
     now = time.time()
-    if _spotify_token_cache["token"] and now < float(_spotify_token_cache["expires_at"]) - 30:
-        return str(_spotify_token_cache["token"])
+    with _SPOTIFY_TOKEN_LOCK:
+        if _spotify_token_cache["token"] and now < float(_spotify_token_cache["expires_at"]) - 30:
+            return str(_spotify_token_cache["token"])
 
     if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
         try:
@@ -676,11 +855,12 @@ def _get_spotify_bearer_token() -> str | None:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=8.0) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+                payload = json.loads(resp.read(MAX_HTTP_TEXT_BYTES).decode("utf-8"))
             token = payload.get("access_token")
             if token:
-                _spotify_token_cache["token"] = token
-                _spotify_token_cache["expires_at"] = now + int(payload.get("expires_in", 3600))
+                with _SPOTIFY_TOKEN_LOCK:
+                    _spotify_token_cache["token"] = token
+                    _spotify_token_cache["expires_at"] = now + int(payload.get("expires_in", 3600))
                 return token
         except Exception as e:
             print(f"[SPOTIFY WARN] Failed to fetch official client_credentials token: {e}")
@@ -694,14 +874,24 @@ def _extract_spotify_url_sync(raw_url: str) -> list[dict]:
     Spotify URL without requiring API keys, always formatted as 'Composer - Song Title'.
     """
     target_url = raw_url.strip()
+    parsed_initial = urllib.parse.urlparse(target_url)
+    initial_host = (parsed_initial.hostname or "").lower()
 
-    if "spotify.link" in target_url or "spoti.fi" in target_url:
+    if _host_matches(initial_host, ("spotify.link", "spoti.fi")):
         try:
             req = urllib.request.Request(target_url, headers=_HTTP_HEADERS)
             with urllib.request.urlopen(req, timeout=8.0) as resp:
-                target_url = resp.geturl()
+                resolved_url = resp.geturl()
+            resolved_host = (urllib.parse.urlparse(resolved_url).hostname or "").lower()
+            if not _host_matches(resolved_host, ("spotify.com",)):
+                print(f"[SPOTIFY WARN] Ignoring short-link redirect to non-Spotify host: {resolved_host}")
+                return []
+            target_url = resolved_url
         except Exception as e:
             print(f"[SPOTIFY WARN] Could not resolve short link {target_url}: {e}")
+            return []
+    elif not _host_matches(initial_host, ("spotify.com",)):
+        return []
 
     match = SPOTIFY_URL_RE.search(target_url)
     if not match:
@@ -1088,9 +1278,11 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
     )
     if not yt_results:
         try:
-            yt_data = await loop.run_in_executor(
-                None, lambda: ytdl_search.extract_info(f"ytsearch6:{cleaned}", download=False)
-            )
+            def _ytdlp_search_sync():
+                with yt_dlp.YoutubeDL(dict(YTDL_SEARCH_OPTS)) as ydl:
+                    return ydl.extract_info(f"ytsearch6:{cleaned}", download=False)
+
+            yt_data = await loop.run_in_executor(None, _ytdlp_search_sync)
             if yt_data:
                 for entry in yt_data.get("entries", [yt_data]):
                     parsed = _parse_single_track_entry(entry, "YouTube")
@@ -1133,31 +1325,47 @@ async def search_tracks_with_suggestions(query: str) -> tuple[list[dict], list[d
     return [], candidates[:5]
 
 
+class UnsupportedUrlError(ValueError):
+    """Raised when a user supplies a URL whose scheme or host is not on the media allowlist."""
+
+
 async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
     """
-    Extracts tracks from a direct URL (YouTube, YouTube Music, or Spotify song/playlist/album),
+    Extracts tracks from a direct URL (YouTube, YouTube Music, Spotify, or SoundCloud),
     OR searches in priority order (1. YouTube Music -> 2. Spotify -> 3. YouTube).
     Returns `(tracks_to_queue, suggestions_if_not_found)`.
     """
     cleaned = query_or_url.strip().strip('"').strip("'").strip("“”‘’").strip()
     loop = asyncio.get_running_loop()
 
-    if cleaned.startswith(("http://", "https://")):
-        parsed_host = urllib.parse.urlparse(cleaned).netloc.lower()
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", cleaned):
+        allowed_url, parsed_host = _is_allowed_media_url(cleaned)
+        if not allowed_url:
+            raise UnsupportedUrlError(
+                f"Unsupported URL host (`{parsed_host or 'invalid'}`). "
+                "Only YouTube, YouTube Music, Spotify, and SoundCloud links are supported."
+            )
 
-        if any(domain in parsed_host for domain in ("spotify.com", "spotify.link", "spoti.fi")):
+        if _host_matches(parsed_host, _SPOTIFY_DOMAINS):
             entries = await loop.run_in_executor(None, lambda: _extract_spotify_url_sync(cleaned))
             print(f"[SPOTIFY] Found {len(entries)} track(s) from Spotify URL.")
             return entries, []
 
-        clean_url, is_playlist, source_label = _normalize_youtube_url(cleaned)
+        if _host_matches(parsed_host, _YOUTUBE_DOMAINS):
+            clean_url, is_playlist, source_label = _normalize_youtube_url(cleaned)
+        else:
+            clean_url, is_playlist, source_label = cleaned, False, "SoundCloud"
+
         mode_str = "PLAYLIST" if is_playlist else "SINGLE TRACK"
         print(f"[YT-DLP] Extracting direct {source_label} {mode_str} URL: {clean_url}")
 
-        extractor = ytdl_flat if is_playlist else ytdl_single
-        data = await loop.run_in_executor(
-            None, lambda: extractor.extract_info(clean_url, download=False)
-        )
+        opts = dict(YTDL_FLAT_OPTS if is_playlist else YTDL_SINGLE_OPTS)
+
+        def _extract_url_sync():
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(clean_url, download=False)
+
+        data = await loop.run_in_executor(None, _extract_url_sync)
         if not data:
             return [], []
 
@@ -1177,6 +1385,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
                 raw_artist = extract_entry_artist(entry)
                 full_title, clean_art, clean_tr = format_artist_and_title(raw_title, raw_artist)
                 dur_sec = parse_duration_str(entry.get("duration"))
+                is_live = bool(entry.get("is_live") or entry.get("live_status") == "is_live")
                 thumb = entry.get("thumbnail") or (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if len(vid) == 11 else "")
                 if url:
                     entries.append(
@@ -1187,6 +1396,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
                             "artist": clean_art,
                             "track_name": clean_tr,
                             "duration": dur_sec,
+                            "is_live": is_live,
                             "thumbnail": thumb,
                             "source": source_label,
                         }
@@ -1205,6 +1415,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
             raw_artist = extract_entry_artist(data)
             full_title, clean_art, clean_tr = format_artist_and_title(raw_title, raw_artist)
             dur_sec = parse_duration_str(data.get("duration"))
+            is_live = bool(data.get("is_live") or data.get("live_status") == "is_live")
             thumb = data.get("thumbnail") or (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if len(vid) == 11 else "")
             entries.append(
                 {
@@ -1214,6 +1425,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
                     "artist": clean_art,
                     "track_name": clean_tr,
                     "duration": dur_sec,
+                    "is_live": is_live,
                     "thumbnail": thumb,
                     "source": source_label,
                 }
@@ -1229,7 +1441,7 @@ async def extract_entries(query_or_url: str) -> tuple[list[dict], list[dict]]:
 # ANTI-STUTTER & ANTI-403 LOCAL-FIRST AUDIO ENGINE + PRE-BUFFERING
 # =====================================================================
 def _prune_old_cached_files_sync(max_age_seconds: float = 7200.0) -> None:
-    """Removes any orphaned temporary audio files older than 2 hours so /tmp stays clean."""
+    """Removes any orphaned temporary audio files older than `max_age_seconds` so the cache stays clean."""
     now = time.time()
     try:
         for fname in os.listdir(TEMP_CACHE_DIR):
@@ -1237,10 +1449,10 @@ def _prune_old_cached_files_sync(max_age_seconds: float = 7200.0) -> None:
             if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > max_age_seconds:
                 try:
                     os.remove(fpath)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except OSError as e:
+                    print(f"[CACHE PRUNE WARN] Could not remove {fpath}: {e}")
+    except OSError as e:
+        print(f"[CACHE PRUNE WARN] Could not scan {TEMP_CACHE_DIR}: {e}")
 
 
 def _probe_stream_url_sync(stream_url: str, http_headers: dict | None) -> bool:
@@ -1272,11 +1484,18 @@ def _probe_stream_url_sync(stream_url: str, http_headers: dict | None) -> bool:
         return False
 
 
+def _reject_live_stream_filter(info: dict, *, incomplete: bool = False) -> str | None:
+    """Prevents yt-dlp from attempting to download an infinite live stream to disk."""
+    if info.get("is_live") or info.get("live_status") == "is_live":
+        return "Skipping local download for live stream"
+    return None
+
+
 def _download_audio_to_temp_sync(target_url: str) -> tuple[dict | None, str | None]:
     """
-    Downloads the track audio into `/tmp/slave_audio_cache` using 10 MB chunked downloading
+    Downloads the track audio into `TEMP_CACHE_DIR` using 10 MB chunked downloading
     (bypassing YouTube's 1x real-time HTTP stream throttling and mid-song TCP drops).
-    Playing from local disk/RAM completely eliminates network-induced audio stuttering.
+    Safely skips live streams and enforces a 50 MB file-size limit.
     """
     _prune_old_cached_files_sync()
     token = f"track_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
@@ -1291,6 +1510,9 @@ def _download_audio_to_temp_sync(target_url: str) -> tuple[dict | None, str | No
         "fragment_retries": 5,
         "concurrent_fragment_downloads": 4,
         "http_chunk_size": 10485760,  # 10 MB chunks bypass YouTube CDN slow-stream throttling
+        "max_filesize": MAX_LOCAL_AUDIO_BYTES,
+        "match_filter": _reject_live_stream_filter,
+        "socket_timeout": 15,
         "source_address": "0.0.0.0",
         "js_runtimes": {"deno": {}, "node": {}},
     }
@@ -1335,29 +1557,33 @@ def _download_audio_to_temp_sync(target_url: str) -> tuple[dict | None, str | No
 def _extract_verified_stream_sync(
     target_url: str,
     duration_hint: int = 0,
+    is_live: bool = False,
 ) -> tuple[dict | None, str | None, dict, str | None]:
     """
     Local-First Anti-Stutter & Anti-403 Stream Resolver:
-      1. For regular songs (<= 15 minutes), downloads the 3-4 MB audio file directly to
-         `/tmp/slave_audio_cache` in 10 MB chunks so FFmpeg plays from local disk with zero
-         network jitter, zero CDN throttling, and zero mid-song HTTP 403 drops.
-      2. For long mixes (> 15 minutes) or if local caching fails, falls back to verified
-         direct HTTP streaming with exact headers.
+      1. For regular songs with known duration (0 < duration <= 15 minutes, non-live), downloads
+         the audio file directly to `TEMP_CACHE_DIR` in 10 MB chunks so FFmpeg plays from local disk
+         with zero network jitter, zero CDN throttling, and zero mid-song HTTP 403 drops.
+      2. For live streams, unknown durations, long mixes (> 15 minutes), or if local caching fails,
+         uses verified direct HTTP streaming with exact headers.
     Returns `(info_dict, playable_url_or_filepath, http_headers, local_temp_filepath)`.
     """
-    prefer_local_file = duration_hint <= 900  # Cache all normal tracks up to 15 minutes locally
+    prefer_local_file = (not is_live) and (0 < duration_hint <= 900)
 
     if prefer_local_file:
         info, local_path = _download_audio_to_temp_sync(target_url)
         if info and local_path:
             return info, local_path, {}, local_path
 
-    for label, extractor in (("primary-http", ytdl_stream), ("fallback-http", ytdl_fallback_stream)):
+    for label, opts in (("primary-http", YTDL_STREAM_OPTS), ("fallback-http", YTDL_FALLBACK_STREAM_OPTS)):
         try:
-            data = extractor.extract_info(target_url, download=False)
+            with yt_dlp.YoutubeDL(dict(opts)) as extractor:
+                data = extractor.extract_info(target_url, download=False)
             if data and "entries" in data and data["entries"]:
                 data = data["entries"][0]
             if data and data.get("url"):
+                if data.get("is_live") or data.get("live_status") == "is_live":
+                    is_live = True
                 s_url = data["url"]
                 headers = dict(data.get("http_headers") or {})
                 if _probe_stream_url_sync(s_url, headers):
@@ -1366,7 +1592,7 @@ def _extract_verified_stream_sync(
         except Exception as e:
             print(f"[STREAM RESOLVER WARN] {label} extraction error: {e}")
 
-    if not prefer_local_file:
+    if not prefer_local_file and not is_live:
         info, local_path = _download_audio_to_temp_sync(target_url)
         if info and local_path:
             return info, local_path, {}, local_path
@@ -1376,15 +1602,23 @@ def _extract_verified_stream_sync(
 
 async def resolve_stream(track_item: dict) -> dict | None:
     """
-    Fetches a verified playable audio stream (preferring local cached files in /tmp),
+    Fetches a verified playable audio stream (preferring local cached files for bounded tracks),
     preserving 'Composer - Song Title', duration, thumbnail, and HTTP headers for FFmpeg.
     """
-    url = track_item.get("url", "")
+    url = track_item.get("url") or track_item.get("webpage_url") or ""
     source_label = track_item.get("source", "YouTube")
     dur_hint = int(track_item.get("duration") or 0)
+    is_live = bool(track_item.get("is_live", False))
     loop = asyncio.get_running_loop()
 
-    if source_label == "Spotify" or "spotify.com" in url or "apple.com" in url:
+    url_host = (urllib.parse.urlparse(url).hostname or "").lower()
+    is_catalog_source = (
+        source_label == "Spotify"
+        or _host_matches(url_host, _SPOTIFY_DOMAINS)
+        or _host_matches(url_host, ("apple.com",))
+    )
+
+    if is_catalog_source:
         search_query = track_item.get("search_query") or track_item.get("title") or ""
         print(f"[SPOTIFY -> AUDIO] Resolving playable studio stream for: '{search_query}'")
         target_watch_url = None
@@ -1406,13 +1640,15 @@ async def resolve_stream(track_item: dict) -> dict | None:
             target_watch_url = f"ytsearch1:{search_query} Official Audio"
 
         data, stream_url, http_headers, local_file = await loop.run_in_executor(
-            None, lambda: _extract_verified_stream_sync(target_watch_url, duration_hint=dur_hint)
+            None,
+            lambda: _extract_verified_stream_sync(target_watch_url, duration_hint=dur_hint, is_live=is_live),
         )
         if not data or not stream_url:
             return None
 
         vid = track_item.get("video_id") or data.get("id") or ""
         return {
+            "url": url,
             "stream_url": stream_url,
             "http_headers": http_headers,
             "local_file": local_file,
@@ -1422,6 +1658,7 @@ async def resolve_stream(track_item: dict) -> dict | None:
             "webpage_url": url,
             "video_id": vid if len(str(vid)) == 11 else "",
             "duration": track_item.get("duration") or parse_duration_str(data.get("duration")),
+            "is_live": bool(data.get("is_live") or data.get("live_status") == "is_live"),
             "thumbnail": track_item.get("thumbnail") or data.get("thumbnail") or "",
             "requester": track_item.get("requester", ""),
             "source": "Spotify",
@@ -1433,7 +1670,8 @@ async def resolve_stream(track_item: dict) -> dict | None:
         standard_watch_url = f"https://www.youtube.com/watch?v={vid_candidate}"
 
     data, stream_url, http_headers, local_file = await loop.run_in_executor(
-        None, lambda: _extract_verified_stream_sync(standard_watch_url, duration_hint=dur_hint)
+        None,
+        lambda: _extract_verified_stream_sync(standard_watch_url, duration_hint=dur_hint, is_live=is_live),
     )
     if not data or not stream_url:
         return None
@@ -1454,6 +1692,7 @@ async def resolve_stream(track_item: dict) -> dict | None:
         webpage_url = webpage_url.replace("www.youtube.com/watch", "music.youtube.com/watch")
 
     return {
+        "url": webpage_url,
         "stream_url": stream_url,
         "http_headers": http_headers,
         "local_file": local_file,
@@ -1463,6 +1702,7 @@ async def resolve_stream(track_item: dict) -> dict | None:
         "webpage_url": webpage_url,
         "video_id": vid if len(str(vid)) == 11 else "",
         "duration": dur_sec,
+        "is_live": bool(data.get("is_live") or data.get("live_status") == "is_live"),
         "thumbnail": thumb,
         "requester": track_item.get("requester", ""),
         "source": source_label,
@@ -1479,23 +1719,24 @@ def _cleanup_track_temp_file(track: dict | None) -> None:
         if lf and os.path.exists(lf):
             try:
                 os.remove(lf)
-            except Exception:
-                pass
+            except OSError as e:
+                print(f"[CACHE CLEANUP WARN] Could not remove {lf}: {e}")
     lf_direct = track.get("local_file")
     if lf_direct and os.path.exists(lf_direct):
         try:
             os.remove(lf_direct)
-        except Exception:
-            pass
+        except OSError as e:
+            print(f"[CACHE CLEANUP WARN] Could not remove {lf_direct}: {e}")
 
 
 def _is_pre_resolved_stream_valid(pre: dict | None, resolved_at: float) -> bool:
     """Checks whether a pre-resolved stream dict is still fresh and ready for instant playback."""
     if not isinstance(pre, dict) or not pre.get("stream_url"):
         return False
-    if (time.monotonic() - resolved_at) > 900.0:
-        return False
     local_file = pre.get("local_file")
+    max_age = 900.0 if local_file else 300.0  # Direct HTTP URLs expire faster than local files
+    if (time.monotonic() - resolved_at) > max_age:
+        return False
     if local_file and not os.path.exists(local_file):
         return False
     return True
@@ -1564,6 +1805,7 @@ class BufferedOpusSource(discord.AudioSource):
         self._ready_event = threading.Event()
         self._prebuffer_frames = prebuffer_frames
         self._cleaned_up = False
+        self._cleanup_lock = threading.Lock()
 
         self._thread = threading.Thread(
             target=self._fill_buffer_loop,
@@ -1603,23 +1845,27 @@ class BufferedOpusSource(discord.AudioSource):
                     except queue.Full:
                         continue
         except Exception as e:
-            print(f"[BUFFER THREAD WARN] {e}")
+            if not self._stop_event.is_set():
+                print(f"[BUFFER THREAD WARN] {e}")
             self._ready_event.set()
             try:
                 self._queue.put_nowait(b"")
-            except Exception:
+            except queue.Full:
                 pass
 
     def read(self) -> bytes:
         # Prevent discord.py's AudioPlayer loop from bursting packets with 0ms sleep if the OS
         # scheduler or Python GIL ever delays the thread by >25ms
         if self.vc is not None:
-            player = getattr(self.vc, "_player", None)
-            if player is not None and hasattr(player, "_start") and hasattr(player, "loops"):
-                now = time.perf_counter()
-                expected = player._start + (player.loops * 0.02)
-                if (now - expected) > 0.025:
-                    player._start = now - (player.loops * 0.02)
+            try:
+                player = getattr(self.vc, "_player", None)
+                if player is not None and hasattr(player, "_start") and hasattr(player, "loops"):
+                    now = time.perf_counter()
+                    expected = player._start + (player.loops * 0.02)
+                    if (now - expected) > 0.025:
+                        player._start = now - (player.loops * 0.02)
+            except Exception:
+                pass
 
         try:
             packet = self._queue.get(timeout=0.05)
@@ -1631,19 +1877,28 @@ class BufferedOpusSource(discord.AudioSource):
             return b"\xf8\xff\xfe"
 
     def cleanup(self) -> None:
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+
         self._stop_event.set()
         try:
             self.inner.cleanup()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[AUDIO CLEANUP WARN] Inner FFmpeg cleanup error: {e}")
+
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.0)
+
         if not self.keep_local_file and self.local_file and os.path.exists(self.local_file):
             try:
                 os.remove(self.local_file)
-            except Exception:
-                pass
+            except OSError as e:
+                print(f"[AUDIO CLEANUP WARN] Could not remove temp file {self.local_file}: {e}")
+
+
+_HTTP_HEADER_KEY_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
 
 def _build_ffmpeg_before_options(
@@ -1652,7 +1907,7 @@ def _build_ffmpeg_before_options(
     seek_seconds: int = 0,
 ) -> str:
     """
-    Builds FFmpeg `before_options` including the exact User-Agent and HTTP headers
+    Builds shlex-safe FFmpeg `before_options` including the exact User-Agent and HTTP headers
     that yt-dlp used when signing the googlevideo.com stream URL.
     """
     parts: list[str] = ["-nostdin"]
@@ -1663,18 +1918,22 @@ def _build_ffmpeg_before_options(
         if http_headers:
             ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
             if ua:
-                safe_ua = str(ua).replace('"', "'")
-                parts.append(f'-user_agent "{safe_ua}"')
+                safe_ua = str(ua).replace("\r", "").replace("\n", "").strip()
+                if safe_ua:
+                    parts.append(f"-user_agent {shlex.quote(safe_ua)}")
 
             header_lines = []
             for k, v in http_headers.items():
-                if k.lower() in ("user-agent", "host", "range", "accept-encoding"):
+                key_str = str(k).strip()
+                if not _HTTP_HEADER_KEY_RE.fullmatch(key_str):
                     continue
-                safe_v = str(v).replace('"', "'").replace("\r", "").replace("\n", "")
-                header_lines.append(f"{k}: {safe_v}")
+                if key_str.lower() in ("user-agent", "host", "range", "accept-encoding"):
+                    continue
+                safe_v = str(v).replace("\r", "").replace("\n", "").strip()
+                header_lines.append(f"{key_str}: {safe_v}")
             if header_lines:
                 joined_headers = "\r\n".join(header_lines) + "\r\n"
-                parts.append(f'-headers "{joined_headers}"')
+                parts.append(f"-headers {shlex.quote(joined_headers)}")
 
         parts.append(FFMPEG_HTTP_RECONNECT_OPTS)
     else:
@@ -1693,8 +1952,8 @@ async def build_audio_source(
     normalize_audio: bool = False,
 ) -> BufferedOpusSource:
     """
-    Creates a pre-buffered, stutter-free Opus audio stream without `from_probe` or
-    `aresample=async=1` jitter.
+    Creates a pre-buffered, stutter-free Opus audio stream off the asyncio event loop
+    so FFmpeg spawning and initial pre-buffering never stall Discord heartbeats.
     """
     before_opts = _build_ffmpeg_before_options(stream_url, http_headers, seek_seconds=seek_seconds)
     filters: list[str] = []
@@ -1706,17 +1965,20 @@ async def build_audio_source(
 
     if filters:
         filter_chain = ",".join(filters)
-        ffmpeg_opts = f'-vn -threads 2 -filter:a "{filter_chain}" -bufsize 4096k'
+        ffmpeg_opts = f"-vn -threads 2 -filter:a {shlex.quote(filter_chain)} -bufsize 4096k"
     else:
         ffmpeg_opts = "-vn -threads 2 -bufsize 4096k"
 
-    opus_source = discord.FFmpegOpusAudio(
-        stream_url,
-        bitrate=128,
-        before_options=before_opts,
-        options=ffmpeg_opts,
-    )
-    return BufferedOpusSource(opus_source, voice_client, local_file=local_file)
+    def _create_source() -> BufferedOpusSource:
+        opus_source = discord.FFmpegOpusAudio(
+            stream_url,
+            bitrate=128,
+            before_options=before_opts,
+            options=ffmpeg_opts,
+        )
+        return BufferedOpusSource(opus_source, voice_client, local_file=local_file)
+
+    return await asyncio.to_thread(_create_source)
 
 
 class GuildMusicState:
@@ -1735,7 +1997,8 @@ class GuildMusicState:
         self.started_at: float = 0.0
         self.seek_offset: float = 0.0
         self.paused_at: float | None = None
-        self.suppress_after_callback: bool = False
+        self.playback_generation: int = 0
+        self.lock: asyncio.Lock = asyncio.Lock()
         self.user_skipped: bool = False
         self.consecutive_failures: int = 0
         self.auto_paused_alone: bool = False
@@ -1758,6 +2021,35 @@ class GuildMusicState:
 # =====================================================================
 # FAVORITES, SAVED PLAYLISTS, CRASH RECOVERY & VOICE PERMISSION RULE
 # =====================================================================
+_DISK_WRITE_LOCK = threading.Lock()
+
+
+def _flush_persistent_data_sync() -> None:
+    """Serializes atomic disk writes of the latest cached persistent data snapshot."""
+    with _DISK_WRITE_LOCK:
+        with _STORAGE_LOCK:
+            snapshot = copy.deepcopy(_load_persistent_data_locked())
+        _write_json_atomic_locked(snapshot)
+
+
+def _schedule_persistent_data_flush() -> None:
+    """Offloads atomic disk writes off the asyncio event loop when running inside a loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _flush_persistent_data_sync()
+        return
+    fut = loop.run_in_executor(None, _flush_persistent_data_sync)
+
+    def _log_flush_error(f: asyncio.Future) -> None:
+        if not f.cancelled():
+            exc = f.exception()
+            if exc:
+                print(f"[STORAGE WARN] Async flush failed: {exc}")
+
+    fut.add_done_callback(_log_flush_error)
+
+
 def _serialize_track_for_storage(track: dict) -> dict:
     """Stores clean metadata for a song so it can be reloaded anytime."""
     return {
@@ -1767,6 +2059,7 @@ def _serialize_track_for_storage(track: dict) -> dict:
         "artist": track.get("artist") or "",
         "track_name": track.get("track_name") or "",
         "duration": int(track.get("duration") or 0),
+        "is_live": bool(track.get("is_live", False)),
         "thumbnail": track.get("thumbnail") or "",
         "source": track.get("source") or "YouTube Music",
     }
@@ -1774,19 +2067,21 @@ def _serialize_track_for_storage(track: dict) -> dict:
 
 def save_liked_track_for_user(user_id: int, track: dict) -> tuple[bool, str]:
     """Saves `track` to a user's personal liked songs list in `slave_data.json`."""
-    data = _load_persistent_data()
-    uid = str(user_id)
-    user_likes: list[dict] = data.setdefault("likes", {}).setdefault(uid, [])
     serialized = _serialize_track_for_storage(track)
     norm_title = _normalize_for_match(serialized["title"])
+    uid = str(user_id)
 
-    for existing in user_likes:
-        if _normalize_for_match(existing.get("title", "")) == norm_title:
-            return False, f"❤️ **{serialized['title']}** is already in your liked songs ({len(user_likes)} total)."
+    with _STORAGE_LOCK:
+        data = _load_persistent_data_locked()
+        user_likes: list[dict] = data.setdefault("likes", {}).setdefault(uid, [])
+        for existing in user_likes:
+            if _normalize_for_match(existing.get("title", "")) == norm_title:
+                return False, f"❤️ **{serialized['title']}** is already in your liked songs ({len(user_likes)} total)."
+        user_likes.append(serialized)
+        total_likes = len(user_likes)
 
-    user_likes.append(serialized)
-    _save_persistent_data(data)
-    return True, f"❤️ Saved **{serialized['title']}** to your personal liked songs! (`{len(user_likes)}` total)"
+    _schedule_persistent_data_flush()
+    return True, f"❤️ Saved **{serialized['title']}** to your personal liked songs! (`{total_likes}` total)"
 
 
 def save_active_session_snapshot(guild_id: int, state: GuildMusicState, clear_snapshot: bool = False) -> None:
@@ -1794,14 +2089,18 @@ def save_active_session_snapshot(guild_id: int, state: GuildMusicState, clear_sn
     Persists the active queue and player settings for `guild_id` to `slave_data.json`
     so the session can be restored in 1 click if the bot or laptop restarts.
     """
-    data = _load_persistent_data()
-    sessions = data.setdefault("sessions", {})
     gid_str = str(guild_id)
+    changed = False
 
     if clear_snapshot:
-        if gid_str in sessions:
-            del sessions[gid_str]
-            _save_persistent_data(data)
+        with _STORAGE_LOCK:
+            data = _load_persistent_data_locked()
+            sessions = data.setdefault("sessions", {})
+            if gid_str in sessions:
+                del sessions[gid_str]
+                changed = True
+        if changed:
+            _schedule_persistent_data_flush()
         return
 
     tracks_to_save: list[dict] = []
@@ -1820,7 +2119,7 @@ def save_active_session_snapshot(guild_id: int, state: GuildMusicState, clear_sn
     )
     tc_id = getattr(state.text_channel, "id", None)
 
-    sessions[gid_str] = {
+    snapshot_entry = {
         "saved_at": int(time.time()),
         "voice_channel_id": vc_id,
         "text_channel_id": tc_id,
@@ -1830,7 +2129,12 @@ def save_active_session_snapshot(guild_id: int, state: GuildMusicState, clear_sn
         "volume": state.volume,
         "tracks": tracks_to_save[:100],
     }
-    _save_persistent_data(data)
+
+    with _STORAGE_LOCK:
+        data = _load_persistent_data_locked()
+        data.setdefault("sessions", {})[gid_str] = snapshot_entry
+
+    _schedule_persistent_data_flush()
 
 
 def check_voice_permission(
@@ -1846,7 +2150,8 @@ def check_voice_permission(
         return (
             False,
             "🔒 **Voice Chat Required:** You must be inside a voice channel to add or control music. "
-            "*(Outside voice chat, you can only view `/playlist`, `/np`, `/slave lyrics`, and `/slave help`.)*",
+            "*(Outside voice chat, you can use `/playlist`, `/np`, `/slave lyrics`, `/slave like`, "
+            "`/slave save list`, `/slave load list`, and `/slave help`.)*",
         )
 
     user_channel = member.voice.channel
@@ -1982,7 +2287,27 @@ def build_full_playlist_text(state: GuildMusicState) -> str:
     return "\n".join(header + body)
 
 
-class NowPlayingControlView(discord.ui.View):
+class BaseSafeView(discord.ui.View):
+    """Base View with error handling so button failures report cleanly instead of silently timing out."""
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        print(f"[UI VIEW ERROR] {type(self).__name__}.{getattr(item, 'label', item)}: {error}")
+        msg = "⚠️ Something went wrong handling that button. Please try again."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+class NowPlayingControlView(BaseSafeView):
     """
     10 Interactive player buttons attached directly to 'Now Playing' cards:
     Row 0: [⏮️ Prev] [⏯️ Pause/Resume] [⏭️ Skip] [🔂 Loop] [🔀 Shuffle]
@@ -2012,11 +2337,15 @@ class NowPlayingControlView(discord.ui.View):
             return
         prev_track = state.history.pop()
         if state.current:
-            state.queue.appendleft(dict(state.current))
+            cur_copy = dict(state.current)
+            cur_copy.pop("local_file", None)
+            state.queue.appendleft(cur_copy)
         state.queue.appendleft(prev_track)
         await interaction.response.defer()
+        state.user_skipped = True
         if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
-            state.user_skipped = True
+            if isinstance(state.voice_client.source, BufferedOpusSource):
+                state.voice_client.source.keep_local_file = False
             state.voice_client.stop()
         else:
             await self.bot_instance.play_next(self.guild_id)
@@ -2053,6 +2382,8 @@ class NowPlayingControlView(discord.ui.View):
         if state.voice_client.is_playing() or state.voice_client.is_paused():
             skipped_title = state.current["title"] if state.current else "current track"
             state.user_skipped = True
+            if isinstance(state.voice_client.source, BufferedOpusSource):
+                state.voice_client.source.keep_local_file = False
             state.voice_client.stop()
             await interaction.response.send_message(f"⏭️ Skipped **{skipped_title}**.", ephemeral=True)
         else:
@@ -2066,6 +2397,10 @@ class NowPlayingControlView(discord.ui.View):
         order = ["off", "track", "queue"]
         next_idx = (order.index(state.loop_mode) + 1) % len(order) if state.loop_mode in order else 0
         state.loop_mode = order[next_idx]
+        if state.voice_client and isinstance(state.voice_client.source, BufferedOpusSource):
+            state.voice_client.source.keep_local_file = (state.loop_mode == "track")
+        if state.loop_mode != "track":
+            self.bot_instance.trigger_pre_resolve(self.guild_id)
         save_active_session_snapshot(self.guild_id, state)
         await interaction.response.edit_message(embed=build_now_playing_embed(state), view=self)
 
@@ -2144,17 +2479,23 @@ class NowPlayingControlView(discord.ui.View):
         state.normalize_audio = not state.normalize_audio
         save_active_session_snapshot(self.guild_id, state)
         await interaction.response.edit_message(embed=build_now_playing_embed(state), view=self)
+        await interaction.followup.send(
+            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** "
+            "*(applies to the next track or `/slave seek`)*.",
+            ephemeral=True,
+        )
 
     @discord.ui.button(emoji="⏹️", label="Stop", style=discord.ButtonStyle.danger, row=1)
     async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = await self._verify_voice(interaction)
         if not state:
             return
+        await interaction.response.defer()
         await self.bot_instance.stop_and_cleanup(self.guild_id, clear_session=True)
-        await interaction.response.send_message("⏹️ Stopped playback, cleared playlist, and left voice.")
+        await interaction.followup.send("⏹️ Stopped playback, cleared playlist, and left voice.")
 
 
-class SessionRestoreView(discord.ui.View):
+class SessionRestoreView(BaseSafeView):
     """1-Click button posted after a reboot if a previous music session was interrupted."""
 
     def __init__(self, bot_instance: "SlaveBot", guild_id: int):
@@ -2164,6 +2505,9 @@ class SessionRestoreView(discord.ui.View):
 
     @discord.ui.button(emoji="🔄", label="Restore Previous Session", style=discord.ButtonStyle.success)
     async def restore_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            await interaction.response.send_message("❌ This button only works inside a server.", ephemeral=True)
+            return
         if not isinstance(interaction.user, discord.Member) or not interaction.user.voice or not interaction.user.voice.channel:
             await interaction.response.send_message(
                 "🔒 Join a voice channel first, then click **🔄 Restore Previous Session**!",
@@ -2181,7 +2525,7 @@ class SessionRestoreView(discord.ui.View):
         await interaction.followup.send(msg)
 
 
-class SearchSuggestionsView(discord.ui.View):
+class SearchSuggestionsView(BaseSafeView):
     """
     Interactive 'Did you mean?' buttons shown when a song search is ambiguous or not found.
     Clicking 1..5 immediately queues and plays that candidate song.
@@ -2215,7 +2559,7 @@ class SearchSuggestionsView(discord.ui.View):
     def _make_pick_callback(self, chosen_track: dict):
         async def _callback(interaction: discord.Interaction):
             state = self.bot_instance.get_guild_state(self.guild_id)
-            if not interaction.user.voice or not interaction.user.voice.channel:
+            if not isinstance(interaction.user, discord.Member) or not interaction.user.voice or not interaction.user.voice.channel:
                 await interaction.response.send_message(
                     "🔒 You must be in a voice channel to pick a song.", ephemeral=True
                 )
@@ -2228,10 +2572,10 @@ class SearchSuggestionsView(discord.ui.View):
 
             await interaction.response.defer()
             voice_channel = interaction.user.voice.channel
-            if state.voice_client is None or not state.voice_client.is_connected():
-                state.voice_client = await voice_channel.connect()
-            elif state.voice_client.channel != voice_channel:
-                await state.voice_client.move_to(voice_channel)
+            connected, err_msg = await self.bot_instance.ensure_voice_connected(state, voice_channel)
+            if not connected:
+                await interaction.followup.send(err_msg, ephemeral=True)
+                return
 
             state.text_channel = interaction.channel
             state.consecutive_failures = 0
@@ -2266,7 +2610,7 @@ class SearchSuggestionsView(discord.ui.View):
         return _callback
 
 
-class PlaylistPaginatorView(discord.ui.View):
+class PlaylistPaginatorView(BaseSafeView):
     """Interactive buttons to flip through playlist pages in-place or open a scrollable full list."""
 
     def __init__(self, state: GuildMusicState, initial_page: int = 1):
@@ -2341,13 +2685,47 @@ class SlaveBot(commands.Bot):
         intents.messages = True
         intents.message_content = True
 
-        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            help_command=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         self.music_states: dict[int, GuildMusicState] = {}
+        self._startup_done: bool = False
+        self._background_tasks: set[asyncio.Task] = set()
 
     def get_guild_state(self, guild_id: int) -> GuildMusicState:
         if guild_id not in self.music_states:
             self.music_states[guild_id] = GuildMusicState()
         return self.music_states[guild_id]
+
+    async def _safe_send(self, channel: discord.abc.Messageable | None, *args, **kwargs) -> discord.Message | None:
+        if channel is None:
+            return None
+        try:
+            return await channel.send(*args, **kwargs)
+        except discord.HTTPException as e:
+            print(f"[CHANNEL SEND WARN] Could not send message: {e}")
+            return None
+
+    async def ensure_voice_connected(
+        self,
+        state: GuildMusicState,
+        voice_channel: discord.VoiceChannel | discord.StageChannel,
+    ) -> tuple[bool, str]:
+        """Safely connects or moves the bot to `voice_channel` with sanitized user error messages."""
+        try:
+            if state.voice_client is None or not state.voice_client.is_connected():
+                state.voice_client = await voice_channel.connect()
+            elif state.voice_client.channel != voice_channel:
+                await state.voice_client.move_to(voice_channel)
+            return True, ""
+        except discord.Forbidden:
+            return False, "❌ I don't have permission to join or speak in that voice channel."
+        except Exception as e:
+            print(f"[VOICE CONNECT ERROR] Failed to join {voice_channel}: {e}")
+            return False, "❌ Failed to join the voice channel. Please check permissions and try again."
 
     async def delete_previous_np_card(self, state: GuildMusicState) -> None:
         """Deletes the previous 'Now Playing' card so only one active player card stays in chat."""
@@ -2356,7 +2734,7 @@ class SlaveBot(commands.Bot):
             state.last_np_message = None
             try:
                 await old_msg.delete()
-            except Exception:
+            except discord.HTTPException:
                 pass
 
     async def send_single_np_card(self, guild_id: int, status_header: str = "🎶 Now Playing") -> None:
@@ -2367,10 +2745,9 @@ class SlaveBot(commands.Bot):
         await self.delete_previous_np_card(state)
         view = NowPlayingControlView(self, guild_id)
         embed = build_now_playing_embed(state, status_header)
-        try:
-            state.last_np_message = await state.text_channel.send(embed=embed, view=view)
-        except Exception as e:
-            print(f"[NP CARD WARN] Could not send Now Playing card: {e}")
+        sent = await self._safe_send(state.text_channel, embed=embed, view=view)
+        if sent is not None:
+            state.last_np_message = sent
 
     def trigger_pre_resolve(self, guild_id: int) -> None:
         """Starts a background task to pre-resolve/cache the stream for #1 Up Next (zero-gap transitions)."""
@@ -2410,24 +2787,46 @@ class SlaveBot(commands.Bot):
     async def stop_and_cleanup(self, guild_id: int, clear_session: bool = True) -> None:
         """Stops playback, cleans up pre-resolved temp files, deletes the old NP card, and leaves voice."""
         state = self.get_guild_state(guild_id)
-        if state.pre_resolve_task and not state.pre_resolve_task.done():
-            state.pre_resolve_task.cancel()
-        for t in state.queue:
-            _cleanup_track_temp_file(t)
-        state.queue.clear()
-        state.current = None
-        state.loop_mode = "off"
-        state.suppress_after_callback = True
-        if clear_session:
-            save_active_session_snapshot(guild_id, state, clear_snapshot=True)
-        await self.delete_previous_np_card(state)
-        if state.voice_client:
-            try:
-                await state.voice_client.disconnect()
-            except Exception:
-                pass
+        async with state.lock:
+            state.playback_generation += 1
+            if state.pre_resolve_task and not state.pre_resolve_task.done():
+                state.pre_resolve_task.cancel()
+                state.pre_resolve_task = None
+            cur_task = asyncio.current_task()
+            if state.alone_disconnect_task and not state.alone_disconnect_task.done():
+                if state.alone_disconnect_task is not cur_task:
+                    state.alone_disconnect_task.cancel()
+                state.alone_disconnect_task = None
+
+            vc = state.voice_client
             state.voice_client = None
-        await self.update_presence_status()
+            if vc is not None:
+                try:
+                    if isinstance(vc.source, BufferedOpusSource):
+                        vc.source.keep_local_file = False
+                    if vc.is_playing() or vc.is_paused():
+                        vc.stop()
+                except Exception as e:
+                    print(f"[VOICE STOP WARN] Error stopping player: {e}")
+                try:
+                    if vc.is_connected():
+                        await vc.disconnect()
+                except Exception as e:
+                    print(f"[VOICE DISCONNECT WARN] Error disconnecting: {e}")
+
+            _cleanup_track_temp_file(state.current)
+            for t in state.queue:
+                _cleanup_track_temp_file(t)
+            state.queue.clear()
+            state.current = None
+            state.loop_mode = "off"
+            state.user_skipped = False
+            state.auto_paused_alone = False
+            state.paused_at = None
+            if clear_session:
+                save_active_session_snapshot(guild_id, state, clear_snapshot=True)
+            await self.delete_previous_np_card(state)
+            await self.update_presence_status()
 
     async def restore_guild_session(
         self,
@@ -2447,10 +2846,9 @@ class SlaveBot(commands.Bot):
             return False, "📭 No interrupted session found to restore on this server."
 
         voice_channel = user.voice.channel
-        if state.voice_client is None or not state.voice_client.is_connected():
-            state.voice_client = await voice_channel.connect()
-        elif state.voice_client.channel != voice_channel:
-            await state.voice_client.move_to(voice_channel)
+        connected, err_msg = await self.ensure_voice_connected(state, voice_channel)
+        if not connected:
+            return False, err_msg
 
         state.text_channel = text_channel
         state.loop_mode = sess.get("loop_mode", "off")
@@ -2492,10 +2890,28 @@ class SlaveBot(commands.Bot):
         except Exception as e:
             print(f"[PRESENCE WARN] Could not update presence: {e}")
 
+    async def on_guild_join(self, guild: discord.Guild):
+        """Immediately syncs Hybrid /slave + shortcut commands to newly joined servers."""
+        try:
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            print(f"[SYNC] Synced commands to newly joined guild: {guild.name} (ID: {guild.id})")
+        except Exception as e:
+            print(f"[SYNC WARN] Failed to sync commands to {guild.name}: {e}")
+
     async def on_ready(self):
         print("=" * 64)
         print(f"slave Music Bot — Version: {BOT_VERSION}")
         print(f"Logged in as: {self.user} (ID: {self.user.id})")
+
+        if self._startup_done:
+            print(f"Gateway reconnected ({len(self.guilds)} server(s)) — skipping duplicate command sync.")
+            print("=" * 64)
+            return
+        self._startup_done = True
+
+        await asyncio.to_thread(_prune_old_cached_files_sync)
+
         ffmpeg_path = shutil.which("ffmpeg")
         print(f"FFmpeg installed: {'YES (' + ffmpeg_path + ')' if ffmpeg_path else 'NO! Please install ffmpeg'}")
         js_runtime = shutil.which("deno") or shutil.which("node") or shutil.which("nodejs")
@@ -2508,6 +2924,7 @@ class SlaveBot(commands.Bot):
             print("PyNaCl (voice library) installed: NO! Run: pip install PyNaCl")
 
         print(f"Connected to {len(self.guilds)} server(s):")
+        global_cmds = list(self.tree.get_commands(guild=None))
         for guild in self.guilds:
             print(f" - {guild.name} (ID: {guild.id}) -> Syncing Hybrid /slave + shortcut commands...")
             try:
@@ -2516,11 +2933,16 @@ class SlaveBot(commands.Bot):
             except Exception as e:
                 print(f"   Failed to sync to {guild.name}: {e}")
 
+        # Remove any stale Discord-side global commands to prevent duplicates while keeping
+        # the global definitions intact in `self.tree` for `on_guild_join`.
         try:
             self.tree.clear_commands(guild=None)
             await self.tree.sync(guild=None)
         except Exception as e:
             print(f"Global cleanup note: {e}")
+        finally:
+            for cmd in global_cmds:
+                self.tree.add_command(cmd, override=True)
 
         data = _load_persistent_data()
         sessions = data.get("sessions", {})
@@ -2547,10 +2969,7 @@ class SlaveBot(commands.Bot):
                         ),
                         color=discord.Color.green(),
                     )
-                    try:
-                        await ch.send(embed=emb, view=SessionRestoreView(self, guild.id))
-                    except Exception:
-                        pass
+                    await self._safe_send(ch, embed=emb, view=SessionRestoreView(self, guild.id))
 
         print(f"slave {BOT_VERSION} is online and ready!")
         print("=" * 64)
@@ -2562,13 +2981,22 @@ class SlaveBot(commands.Bot):
         after: discord.VoiceState,
     ):
         """
-        Smart Auto-Pause When Alone:
+        Handles bot disconnects/kicks and Smart Auto-Pause When Alone:
+        - If the bot itself is kicked/disconnected from voice, cleans up playback state while
+          preserving the session snapshot for `/slave restore`.
         - When all human members leave the active voice channel, pauses playback immediately
           and starts a 3-minute countdown before disconnecting.
         - If a human rejoins within 3 minutes, automatically resumes playback!
         """
         guild = member.guild
         state = self.music_states.get(guild.id)
+
+        if self.user and member.id == self.user.id:
+            if before.channel is not None and after.channel is None:
+                if state and (state.current or state.queue or state.voice_client):
+                    await self.stop_and_cleanup(guild.id, clear_session=False)
+            return
+
         if not state or not state.voice_client or not state.voice_client.is_connected():
             return
 
@@ -2584,27 +3012,29 @@ class SlaveBot(commands.Bot):
                 vc.pause()
                 state.paused_at = time.monotonic()
                 state.auto_paused_alone = True
-                if state.text_channel:
-                    await state.text_channel.send(
-                        "⏸️ **Auto-Paused:** Everyone left the voice channel. "
-                        "I'll wait 3 minutes before disconnecting."
-                    )
+                await self._safe_send(
+                    state.text_channel,
+                    "⏸️ **Auto-Paused:** Everyone left the voice channel. "
+                    "I'll wait 3 minutes before disconnecting.",
+                )
 
             if state.alone_disconnect_task is None or state.alone_disconnect_task.done():
                 async def _wait_and_leave():
                     try:
                         await asyncio.sleep(180)
-                        if state.voice_client and state.voice_client.is_connected():
+                        if state.voice_client and state.voice_client.is_connected() and state.voice_client.channel:
                             current_humans = [m for m in state.voice_client.channel.members if not m.bot]
                             if len(current_humans) == 0:
                                 await self.stop_and_cleanup(guild.id, clear_session=False)
-                                if state.text_channel:
-                                    await state.text_channel.send(
-                                        "👋 Left the voice channel after 3 minutes of inactivity. "
-                                        "*(Use `/slave restore` to resume your queue later!)*"
-                                    )
+                                await self._safe_send(
+                                    state.text_channel,
+                                    "👋 Left the voice channel after 3 minutes of inactivity. "
+                                    "*(Use `/slave restore` to resume your queue later!)*",
+                                )
                     except asyncio.CancelledError:
                         pass
+                    except Exception as e:
+                        print(f"[AUTO-LEAVE WARN] Disconnect task error: {e}")
 
                 state.alone_disconnect_task = asyncio.create_task(_wait_and_leave())
         else:
@@ -2617,169 +3047,306 @@ class SlaveBot(commands.Bot):
                     state.paused_at = None
                 state.auto_paused_alone = False
                 vc.resume()
-                if state.text_channel:
-                    await state.text_channel.send("▶️ **Welcome back!** Resumed playback automatically.")
+                await self._safe_send(state.text_channel, "▶️ **Welcome back!** Resumed playback automatically.")
 
-    async def play_next(self, guild_id: int, seek_seconds: int = 0):
+    def _schedule_after_playing(
+        self,
+        guild_id: int,
+        play_gen: int,
+        error: Exception | None,
+        started_at: float,
+        was_seek: bool,
+    ) -> None:
+        """Event-loop bridge invoked via call_soon_threadsafe from discord.py's AudioPlayer thread."""
+        task = self.loop.create_task(
+            self._handle_track_finished(guild_id, play_gen, error, started_at, was_seek)
+        )
+        self._background_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            self._background_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc:
+                    print(f"[PLAYER TASK ERROR] Unhandled error advancing queue for guild {guild_id}: {exc}")
+
+        task.add_done_callback(_on_done)
+
+    async def _handle_track_finished(
+        self,
+        guild_id: int,
+        play_gen: int,
+        error: Exception | None,
+        started_at: float,
+        was_seek: bool,
+    ) -> None:
+        """Handles end-of-track transitions safely on the asyncio event loop."""
+        if error:
+            print(f"[PLAYER ERROR] {error}")
+
+        state = self.get_guild_state(guild_id)
+        if play_gen != state.playback_generation:
+            return
+
+        play_duration = time.monotonic() - started_at
+        if not state.user_skipped and play_duration < 4.0 and not was_seek:
+            state.consecutive_failures += 1
+            print(
+                f"[PLAYER WARN] Track ended prematurely after {play_duration:.1f}s "
+                f"(failure #{state.consecutive_failures})"
+            )
+        else:
+            state.consecutive_failures = 0
+
+        await self.play_next(guild_id)
+
+    async def play_next(self, guild_id: int, seek_seconds: int | None = None):
         """
-        Plays the next song in the queue (using the pre-cached local file if ready for 0.0s gap),
-        triggers background pre-resolving for the following track, and updates the single player card.
+        Plays the next song in the queue (or seeks/restarts the current song when `seek_seconds`
+        is not None), serialized per guild via `state.lock` to prevent concurrent playback races.
         """
         state = self.get_guild_state(guild_id)
 
-        if state.voice_client is None or not state.voice_client.is_connected():
-            state.current = None
-            await self.update_presence_status()
-            return
-
-        if state.consecutive_failures >= 3:
-            state.current = None
-            state.consecutive_failures = 0
-            await self.update_presence_status()
-            if state.text_channel:
-                await state.text_channel.send(
-                    "⚠️ **Playback Paused (3 failed streams in a row):** "
-                    "Your remaining playlist has been preserved so it won't get skipped! "
-                    "Please update `yt-dlp` on your Zorin laptop (`pip install -U --pre \"yt-dlp[default,curl-cffi]\"` "
-                    "and `sudo apt install -y nodejs`) and restart `slave-bot`."
-                )
-            return
-
-        next_item = None
-        if seek_seconds > 0 and state.current:
-            next_item = dict(state.current)
-        else:
-            if state.current and state.loop_mode != "track":
-                state.history.append(dict(state.current))
-
-            if state.loop_mode == "track" and state.current:
-                next_item = dict(state.current)
-            elif state.queue:
-                if state.loop_mode == "queue" and state.current:
-                    state.queue.append(
-                        {
-                            "url": state.current.get("webpage_url") or state.current.get("url"),
-                            "video_id": state.current.get("video_id", ""),
-                            "title": state.current.get("title", "Unknown Track"),
-                            "artist": state.current.get("artist", ""),
-                            "track_name": state.current.get("track_name", ""),
-                            "duration": state.current.get("duration", 0),
-                            "thumbnail": state.current.get("thumbnail", ""),
-                            "requester": state.current.get("requester", ""),
-                            "source": state.current.get("source", "YouTube"),
-                        }
-                    )
-                next_item = state.queue.popleft()
-            elif state.autoplay and (state.current or state.history):
-                seed_track = state.current or state.history[-1]
-                seed_vid = seed_track.get("video_id", "")
-                loop = asyncio.get_running_loop()
-                print(f"[AUTOPLAY] Finding related song for: {seed_track.get('title')}")
-                radio_candidates = []
-                if len(str(seed_vid)) == 11:
-                    radio_candidates = await loop.run_in_executor(
-                        None, lambda: _fetch_ytmusic_radio_sync(seed_vid)
-                    )
-                if not radio_candidates and seed_track.get("artist"):
-                    radio_candidates = await loop.run_in_executor(
-                        None, lambda: _search_ytmusic_innertube_sync(seed_track["artist"], limit=8)
-                    )
-                recent_titles = {_normalize_for_match(h.get("title", "")) for h in state.history}
-                if state.current:
-                    recent_titles.add(_normalize_for_match(state.current.get("title", "")))
-                for cand in radio_candidates:
-                    if _normalize_for_match(cand.get("title", "")) not in recent_titles:
-                        cand["requester"] = "📻 Autoplay"
-                        next_item = cand
-                        break
-
-        if not next_item:
-            state.current = None
-            state.consecutive_failures = 0
-            save_active_session_snapshot(guild_id, state, clear_snapshot=True)
-            await self.delete_previous_np_card(state)
-            await self.update_presence_status()
-            if state.text_channel:
-                await state.text_channel.send("✅ Queue finished! Use `/play` or `/slave play` to add more music.")
-            return
-
-        pre_stream = next_item.pop("_pre_resolved_stream", None)
-        pre_at = next_item.pop("_pre_resolved_at", 0.0)
-        if seek_seconds > 0 and next_item.get("local_file") and os.path.exists(next_item["local_file"]):
-            stream_info = next_item
-        elif seek_seconds == 0 and _is_pre_resolved_stream_valid(pre_stream, pre_at):
-            print(f"[ZERO-GAP ⚡] Starting pre-cached track immediately: {pre_stream.get('title')}")
-            stream_info = pre_stream
-            if next_item.get("requester"):
-                stream_info["requester"] = next_item["requester"]
-        else:
-            stream_info = await resolve_stream(next_item)
-
-        if not stream_info:
-            state.consecutive_failures += 1
-            if state.text_channel:
-                await state.text_channel.send(
-                    f"⚠️ Could not load audio for **{next_item.get('title', 'track')}**, skipping..."
-                )
-            await self.play_next(guild_id)
-            return
-
-        state.current = stream_info
-        save_active_session_snapshot(guild_id, state)
-
-        try:
-            source = await build_audio_source(
-                stream_info["stream_url"],
-                state.volume,
-                state.voice_client,
-                seek_seconds=seek_seconds,
-                http_headers=stream_info.get("http_headers"),
-                local_file=stream_info.get("local_file"),
-                normalize_audio=state.normalize_audio,
-            )
-            if state.loop_mode == "track":
-                source.keep_local_file = True
-        except Exception as e:
-            print(f"[FFMPEG ERROR] {e}")
-            state.consecutive_failures += 1
-            if state.text_channel:
-                await state.text_channel.send(
-                    f"⚠️ Audio pipeline error on **{stream_info['title']}**, skipping..."
-                )
-            await self.play_next(guild_id)
-            return
-
-        state.started_at = time.monotonic()
-        state.seek_offset = float(seek_seconds)
-        state.paused_at = None
-        state.user_skipped = False
-
-        def after_playing(error):
-            if error:
-                print(f"[PLAYER ERROR] {error}")
-            if state.suppress_after_callback:
-                state.suppress_after_callback = False
+        async with state.lock:
+            if state.voice_client is None or not state.voice_client.is_connected():
+                _cleanup_track_temp_file(state.current)
+                state.current = None
+                await self.update_presence_status()
                 return
 
-            play_duration = time.monotonic() - state.started_at
-            if not state.user_skipped and play_duration < 4.0 and seek_seconds == 0:
-                state.consecutive_failures += 1
-                print(
-                    f"[PLAYER WARN] Track ended prematurely after {play_duration:.1f}s "
-                    f"(failure #{state.consecutive_failures})"
+            is_seek = seek_seconds is not None
+            if not is_seek and (state.voice_client.is_playing() or state.voice_client.is_paused()):
+                self.trigger_pre_resolve(guild_id)
+                return
+
+            if is_seek:
+                if not state.current:
+                    return
+                state.playback_generation += 1
+                if state.voice_client.is_playing() or state.voice_client.is_paused():
+                    if isinstance(state.voice_client.source, BufferedOpusSource):
+                        state.voice_client.source.keep_local_file = True
+                    state.voice_client.stop()
+
+            current_seek: int | None = seek_seconds
+
+            while True:
+                if state.voice_client is None or not state.voice_client.is_connected():
+                    _cleanup_track_temp_file(state.current)
+                    state.current = None
+                    await self.update_presence_status()
+                    return
+
+                if state.consecutive_failures >= 3:
+                    _cleanup_track_temp_file(state.current)
+                    state.current = None
+                    state.consecutive_failures = 0
+                    await self.update_presence_status()
+                    await self._safe_send(
+                        state.text_channel,
+                        "⚠️ **Playback Paused (3 failed streams in a row):** "
+                        "Your remaining playlist has been preserved so it won't get skipped! "
+                        "Please update `yt-dlp` (`pip install -U --pre \"yt-dlp[default,curl-cffi]\"` "
+                        "and ensure `nodejs` is installed) and restart `slave-bot`.",
+                    )
+                    return
+
+                is_seek_iter = current_seek is not None
+                actual_seek = max(0, int(current_seek)) if is_seek_iter else 0
+                is_track_loop_repeat = (
+                    (not is_seek_iter)
+                    and (state.loop_mode == "track")
+                    and bool(state.current)
+                    and (not state.user_skipped)
                 )
-            else:
-                state.consecutive_failures = 0
 
-            asyncio.run_coroutine_threadsafe(self.play_next(guild_id), self.loop)
+                next_item = None
+                if is_seek_iter and state.current:
+                    next_item = dict(state.current)
+                else:
+                    prev_current = state.current
+                    if prev_current and not is_track_loop_repeat:
+                        if state.loop_mode == "track" and state.user_skipped:
+                            _cleanup_track_temp_file(prev_current)
+                        hist_copy = dict(prev_current)
+                        hist_copy.pop("local_file", None)
+                        state.history.append(hist_copy)
 
-        state.voice_client.play(source, after=after_playing)
-        await self.update_presence_status()
+                    if is_track_loop_repeat and prev_current:
+                        next_item = dict(prev_current)
+                    elif state.queue:
+                        if state.loop_mode == "queue" and prev_current:
+                            state.queue.append(
+                                {
+                                    "url": prev_current.get("webpage_url") or prev_current.get("url"),
+                                    "video_id": prev_current.get("video_id", ""),
+                                    "title": prev_current.get("title", "Unknown Track"),
+                                    "artist": prev_current.get("artist", ""),
+                                    "track_name": prev_current.get("track_name", ""),
+                                    "duration": prev_current.get("duration", 0),
+                                    "is_live": bool(prev_current.get("is_live", False)),
+                                    "thumbnail": prev_current.get("thumbnail", ""),
+                                    "requester": prev_current.get("requester", ""),
+                                    "source": prev_current.get("source", "YouTube"),
+                                }
+                            )
+                        next_item = state.queue.popleft()
+                    elif state.autoplay and (prev_current or state.history):
+                        seed_track = prev_current or state.history[-1]
+                        seed_vid = seed_track.get("video_id", "")
+                        print(f"[AUTOPLAY] Finding related song for: {seed_track.get('title')}")
+                        radio_candidates = []
+                        if len(str(seed_vid)) == 11:
+                            radio_candidates = await asyncio.to_thread(_fetch_ytmusic_radio_sync, seed_vid)
+                        if not radio_candidates and seed_track.get("artist"):
+                            radio_candidates = await asyncio.to_thread(
+                                _search_ytmusic_innertube_sync, seed_track["artist"], 8
+                            )
+                        recent_titles = {_normalize_for_match(h.get("title", "")) for h in state.history}
+                        if prev_current:
+                            recent_titles.add(_normalize_for_match(prev_current.get("title", "")))
+                        for cand in radio_candidates:
+                            if _normalize_for_match(cand.get("title", "")) not in recent_titles:
+                                cand["requester"] = "📻 Autoplay"
+                                next_item = cand
+                                break
 
-        self.trigger_pre_resolve(guild_id)
+                state.user_skipped = False
+                state.current = None
 
-        if state.text_channel and seek_seconds == 0:
-            await self.send_single_np_card(guild_id, "🎶 Now Playing")
+                if not next_item:
+                    state.consecutive_failures = 0
+                    save_active_session_snapshot(guild_id, state, clear_snapshot=True)
+                    await self.delete_previous_np_card(state)
+                    await self.update_presence_status()
+                    await self._safe_send(
+                        state.text_channel,
+                        "✅ Queue finished! Use `/play` or `/slave play` to add more music.",
+                    )
+                    return
+
+                pre_stream = next_item.pop("_pre_resolved_stream", None)
+                pre_at = next_item.pop("_pre_resolved_at", 0.0)
+                used_pre_resolved = False
+
+                if (is_seek_iter or is_track_loop_repeat) and next_item.get("local_file") and os.path.exists(next_item["local_file"]):
+                    stream_info = next_item
+                elif (not is_seek_iter) and _is_pre_resolved_stream_valid(pre_stream, pre_at):
+                    pre_ok = True
+                    if not pre_stream.get("local_file"):
+                        pre_ok = await asyncio.to_thread(
+                            _probe_stream_url_sync,
+                            pre_stream.get("stream_url", ""),
+                            pre_stream.get("http_headers"),
+                        )
+                    if pre_ok:
+                        print(f"[ZERO-GAP ⚡] Starting pre-cached track immediately: {pre_stream.get('title')}")
+                        stream_info = pre_stream
+                        used_pre_resolved = True
+                        if next_item.get("requester"):
+                            stream_info["requester"] = next_item["requester"]
+                    else:
+                        print("[PRE-RESOLVE] Cached HTTP stream expired; re-resolving fresh stream...")
+                        stream_info = await resolve_stream(next_item)
+                else:
+                    if pre_stream:
+                        _cleanup_track_temp_file(pre_stream)
+                    stream_info = await resolve_stream(next_item)
+
+                if not stream_info:
+                    state.consecutive_failures += 1
+                    await self._safe_send(
+                        state.text_channel,
+                        f"⚠️ Could not load audio for **{next_item.get('title', 'track')}**, skipping...",
+                    )
+                    current_seek = None
+                    continue
+
+                source: BufferedOpusSource | None = None
+                try:
+                    source = await build_audio_source(
+                        stream_info["stream_url"],
+                        state.volume,
+                        state.voice_client,
+                        seek_seconds=actual_seek,
+                        http_headers=stream_info.get("http_headers"),
+                        local_file=stream_info.get("local_file"),
+                        normalize_audio=state.normalize_audio,
+                    )
+                except Exception as e:
+                    print(f"[FFMPEG ERROR] {e}")
+                    _cleanup_track_temp_file(stream_info)
+                    if used_pre_resolved:
+                        fresh_stream = await resolve_stream(next_item)
+                        if fresh_stream:
+                            try:
+                                source = await build_audio_source(
+                                    fresh_stream["stream_url"],
+                                    state.volume,
+                                    state.voice_client,
+                                    seek_seconds=actual_seek,
+                                    http_headers=fresh_stream.get("http_headers"),
+                                    local_file=fresh_stream.get("local_file"),
+                                    normalize_audio=state.normalize_audio,
+                                )
+                                stream_info = fresh_stream
+                            except Exception as retry_err:
+                                print(f"[FFMPEG RETRY ERROR] {retry_err}")
+                                _cleanup_track_temp_file(fresh_stream)
+                                source = None
+                    if source is None:
+                        state.consecutive_failures += 1
+                        await self._safe_send(
+                            state.text_channel,
+                            f"⚠️ Audio pipeline error on **{stream_info['title']}**, skipping...",
+                        )
+                        current_seek = None
+                        continue
+
+                if state.voice_client is None or not state.voice_client.is_connected():
+                    source.cleanup()
+                    _cleanup_track_temp_file(stream_info)
+                    await self.update_presence_status()
+                    return
+
+                source.keep_local_file = (state.loop_mode == "track")
+                state.playback_generation += 1
+                play_gen = state.playback_generation
+                started_at_ts = time.monotonic()
+
+                def after_playing(
+                    error: Exception | None,
+                    _gid: int = guild_id,
+                    _gen: int = play_gen,
+                    _started: float = started_at_ts,
+                    _was_seek: bool = is_seek_iter,
+                ) -> None:
+                    self.loop.call_soon_threadsafe(
+                        self._schedule_after_playing, _gid, _gen, error, _started, _was_seek
+                    )
+
+                try:
+                    state.voice_client.play(source, after=after_playing)
+                except Exception as e:
+                    print(f"[VOICE PLAY ERROR] {e}")
+                    source.keep_local_file = False
+                    source.cleanup()
+                    _cleanup_track_temp_file(stream_info)
+                    state.consecutive_failures += 1
+                    current_seek = None
+                    continue
+
+                state.current = stream_info
+                state.started_at = started_at_ts
+                state.seek_offset = float(actual_seek)
+                state.paused_at = None
+                save_active_session_snapshot(guild_id, state)
+                await self.update_presence_status()
+                self.trigger_pre_resolve(guild_id)
+
+                if state.text_channel and not is_seek_iter:
+                    await self.send_single_np_card(guild_id, "🎶 Now Playing")
+                return
 
 
 bot = SlaveBot()
@@ -2890,18 +3457,18 @@ async def handle_queue_tracks(
         return reason, None, None
 
     voice_channel = user.voice.channel
-    try:
-        if state.voice_client is None or not state.voice_client.is_connected():
-            state.voice_client = await voice_channel.connect()
-        elif state.voice_client.channel != voice_channel:
-            await state.voice_client.move_to(voice_channel)
-    except Exception as e:
-        return f"❌ Failed to join voice channel: `{e}`", None, None
+    connected, err_msg = await bot.ensure_voice_connected(state, voice_channel)
+    if not connected:
+        return err_msg, None, None
 
     state.text_channel = text_channel
     state.consecutive_failures = 0
 
-    tracks, suggestions = await extract_entries(query)
+    try:
+        tracks, suggestions = await extract_entries(query)
+    except UnsupportedUrlError as e:
+        return f"❌ {e}", None, None
+
     if not tracks:
         if suggestions:
             lines = [
@@ -2991,6 +3558,7 @@ class SafeSlaveGroup(app_commands.Group):
 slave_group = SafeSlaveGroup(
     name="slave",
     description="Control the slave music bot (1. YouTube Music -> 2. Spotify -> 3. YouTube)",
+    guild_only=True,
 )
 
 
@@ -3099,7 +3667,14 @@ async def slave_seek(interaction: discord.Interaction, timestamp: str):
         await interaction.response.send_message("❌ Nothing is playing right now.", ephemeral=True)
         return
 
-    target_sec = parse_duration_str(timestamp)
+    target_sec = parse_seek_timestamp(timestamp)
+    if target_sec is None:
+        await interaction.response.send_message(
+            "❌ Invalid timestamp. Use `0:00`, `1:30`, `1:02:15`, or seconds like `90`.",
+            ephemeral=True,
+        )
+        return
+
     dur = int(state.current.get("duration") or 0)
     if dur > 0 and target_sec >= dur:
         await interaction.response.send_message(
@@ -3108,15 +3683,12 @@ async def slave_seek(interaction: discord.Interaction, timestamp: str):
         )
         return
 
+    track_title = state.current.get("title", "current track")
     await interaction.response.defer()
-    state.suppress_after_callback = True
-    if state.voice_client.is_playing() or state.voice_client.is_paused():
-        if isinstance(state.voice_client.source, BufferedOpusSource):
-            state.voice_client.source.keep_local_file = True
-        state.voice_client.stop()
     await bot.play_next(interaction.guild_id, seek_seconds=target_sec)
+    active_title = state.current.get("title", track_title) if state.current else track_title
     await interaction.followup.send(
-        f"⏩ Jumped to **`{format_seconds(target_sec)}`** in **{state.current['title']}**!"
+        f"⏩ Jumped to **`{format_seconds(target_sec)}`** in **{active_title}**!"
     )
 
 
@@ -3133,12 +3705,16 @@ async def slave_previous(interaction: discord.Interaction):
 
     prev_track = state.history.pop()
     if state.current:
-        state.queue.appendleft(dict(state.current))
+        cur_copy = dict(state.current)
+        cur_copy.pop("local_file", None)
+        state.queue.appendleft(cur_copy)
     state.queue.appendleft(prev_track)
 
     await interaction.response.send_message(f"⏮️ Returning to previous track: **{prev_track['title']}**...")
+    state.user_skipped = True
     if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
-        state.user_skipped = True
+        if isinstance(state.voice_client.source, BufferedOpusSource):
+            state.voice_client.source.keep_local_file = False
         state.voice_client.stop()
     else:
         await bot.play_next(interaction.guild_id)
@@ -3162,7 +3738,7 @@ async def slave_autoplay(interaction: discord.Interaction):
 @slave_group.command(name="restore", description="Restore and resume the last interrupted queue after a reboot")
 async def slave_restore(interaction: discord.Interaction):
     await interaction.response.defer(thinking=True)
-    ok, msg = await bot.restore_guild_session(interaction.guild, interaction.user, interaction.channel)
+    _ok, msg = await bot.restore_guild_session(interaction.guild, interaction.user, interaction.channel)
     await interaction.followup.send(msg)
 
 
@@ -3241,13 +3817,16 @@ async def slave_lyrics(interaction: discord.Interaction, query: str | None = Non
         )
 
 
+_PLAYLIST_NAME_RE = re.compile(r"^[a-z0-9 _-]{1,50}$")
+
+
 @slave_group.command(
     name="save",
     description="Save current queue as a server playlist (or type 'list' to view saved playlists)",
 )
 @app_commands.describe(name="Name for this saved playlist (or type 'list' to see all saved playlists)")
 async def slave_save(interaction: discord.Interaction, name: str):
-    clean_name = name.strip().lower()[:50]
+    clean_name = re.sub(r"\s+", " ", name.strip().lower())[:50]
     data = _load_persistent_data()
     guild_pl = data.setdefault("playlists", {}).setdefault(str(interaction.guild_id), {})
 
@@ -3264,6 +3843,13 @@ async def slave_save(interaction: discord.Interaction, name: str):
             color=discord.Color.blurple(),
         )
         await interaction.response.send_message(embed=embed)
+        return
+
+    if not clean_name or not _PLAYLIST_NAME_RE.fullmatch(clean_name):
+        await interaction.response.send_message(
+            "❌ Invalid playlist name. Use 1–50 letters, numbers, spaces, `_`, or `-`.",
+            ephemeral=True,
+        )
         return
 
     state = bot.get_guild_state(interaction.guild_id)
@@ -3283,7 +3869,7 @@ async def slave_save(interaction: discord.Interaction, name: str):
         return
 
     guild_pl[clean_name] = tracks_to_save
-    _save_persistent_data(data)
+    await _save_persistent_data_async(data)
 
     await interaction.response.send_message(
         f"💾 Saved playlist **`{clean_name}`** with **{len(tracks_to_save)} track(s)**! "
@@ -3324,19 +3910,20 @@ async def slave_load(interaction: discord.Interaction, name: str):
         return
 
     if clean_name not in guild_pl:
-        available = ", ".join(f"`{k}`" for k in guild_pl.keys()) or "*None saved yet*"
+        available = ", ".join(f"`{k}`" for k in guild_pl) or "*None saved yet*"
         await interaction.response.send_message(
             f"❌ Saved playlist **`{clean_name}`** not found. Available playlists: {available}",
             ephemeral=True,
         )
         return
 
+    await interaction.response.defer(thinking=True)
     saved_tracks = guild_pl[clean_name]
     voice_channel = interaction.user.voice.channel
-    if state.voice_client is None or not state.voice_client.is_connected():
-        state.voice_client = await voice_channel.connect()
-    elif state.voice_client.channel != voice_channel:
-        await state.voice_client.move_to(voice_channel)
+    connected, err_msg = await bot.ensure_voice_connected(state, voice_channel)
+    if not connected:
+        await interaction.followup.send(err_msg, ephemeral=True)
+        return
 
     state.text_channel = interaction.channel
     state.consecutive_failures = 0
@@ -3346,7 +3933,7 @@ async def slave_load(interaction: discord.Interaction, name: str):
         state.queue.append(copy_t)
 
     save_active_session_snapshot(interaction.guild_id, state)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"📂 Loaded **{len(saved_tracks)} track(s)** from saved playlist **`{clean_name}`**!"
     )
     if not state.voice_client.is_playing() and not state.voice_client.is_paused():
@@ -3372,7 +3959,7 @@ async def slave_deletesaved(interaction: discord.Interaction, name: str):
         await interaction.response.send_message(f"❌ Saved playlist **`{clean_name}`** not found.", ephemeral=True)
         return
     del guild_pl[clean_name]
-    _save_persistent_data(data)
+    await _save_persistent_data_async(data)
     await interaction.response.send_message(f"🗑️ Deleted saved playlist **`{clean_name}`**.")
 
 
@@ -3403,11 +3990,12 @@ async def slave_playlikes(interaction: discord.Interaction):
         )
         return
 
+    await interaction.response.defer(thinking=True)
     voice_channel = interaction.user.voice.channel
-    if state.voice_client is None or not state.voice_client.is_connected():
-        state.voice_client = await voice_channel.connect()
-    elif state.voice_client.channel != voice_channel:
-        await state.voice_client.move_to(voice_channel)
+    connected, err_msg = await bot.ensure_voice_connected(state, voice_channel)
+    if not connected:
+        await interaction.followup.send(err_msg, ephemeral=True)
+        return
 
     state.text_channel = interaction.channel
     state.consecutive_failures = 0
@@ -3417,7 +4005,7 @@ async def slave_playlikes(interaction: discord.Interaction):
         state.queue.append(copy_t)
 
     save_active_session_snapshot(interaction.guild_id, state)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"❤️ Queued **{len(user_likes)}** song(s) from **{interaction.user.display_name}**'s liked tracks!"
     )
     if not state.voice_client.is_playing() and not state.voice_client.is_paused():
@@ -3503,8 +4091,10 @@ async def slave_skip(interaction: discord.Interaction, position: int | None = No
             _cleanup_track_temp_file(discarded)
         target = state.queue[0]["title"]
         state.consecutive_failures = 0
+        state.user_skipped = True
         if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
-            state.user_skipped = True
+            if isinstance(state.voice_client.source, BufferedOpusSource):
+                state.voice_client.source.keep_local_file = False
             state.voice_client.stop()
         else:
             await bot.play_next(interaction.guild_id)
@@ -3514,6 +4104,8 @@ async def slave_skip(interaction: discord.Interaction, position: int | None = No
     if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
         skipped_title = state.current["title"] if state.current else "current track"
         state.user_skipped = True
+        if isinstance(state.voice_client.source, BufferedOpusSource):
+            state.voice_client.source.keep_local_file = False
         state.voice_client.stop()
         await interaction.response.send_message(f"⏭️ Skipped **{skipped_title}**.")
     else:
@@ -3560,6 +4152,8 @@ async def slave_loop(interaction: discord.Interaction, mode: app_commands.Choice
     state.loop_mode = mode.value
     if state.voice_client and isinstance(state.voice_client.source, BufferedOpusSource):
         state.voice_client.source.keep_local_file = (mode.value == "track")
+    if mode.value != "track":
+        bot.trigger_pre_resolve(interaction.guild_id)
     save_active_session_snapshot(interaction.guild_id, state)
     labels = {"off": "⏹️ Loop disabled.", "track": "🔂 Looping current track.", "queue": "🔁 Looping whole playlist."}
     await interaction.response.send_message(labels[mode.value])
@@ -3595,8 +4189,8 @@ async def slave_nowplaying(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, view=view)
     try:
         state.last_np_message = await interaction.original_response()
-    except Exception:
-        pass
+    except discord.HTTPException as e:
+        print(f"[NP CARD WARN] Could not fetch original response: {e}")
 
 
 @slave_group.command(name="stop", description="Stop playback, clear the playlist, and leave voice")
@@ -3606,8 +4200,9 @@ async def slave_stop(interaction: discord.Interaction):
     if not allowed:
         await interaction.response.send_message(reason, ephemeral=True)
         return
+    await interaction.response.defer()
     await bot.stop_and_cleanup(interaction.guild_id, clear_session=True)
-    await interaction.response.send_message("⏹️ Stopped playback, cleared playlist, and left the voice channel.")
+    await interaction.followup.send("⏹️ Stopped playback, cleared playlist, and left the voice channel.")
 
 
 @slave_group.command(name="help", description="List all available /slave and shortcut commands (open to everyone)")
@@ -3644,6 +4239,7 @@ bot.tree.add_command(slave_group, override=True)
     name="play",
     description="Fast shortcut for /slave play (with live YouTube Music autocomplete)",
 )
+@app_commands.guild_only()
 @app_commands.describe(query="Song name (e.g. 'Daft Punk - Revolution 909') or URL")
 @app_commands.autocomplete(query=play_query_autocomplete)
 async def shortcut_play(interaction: discord.Interaction, query: str):
@@ -3654,6 +4250,7 @@ async def shortcut_play(interaction: discord.Interaction, query: str):
     name="skip",
     description="Fast shortcut for /slave skip (skip current track or jump to track #)",
 )
+@app_commands.guild_only()
 @app_commands.describe(position="Optional track number from /playlist to jump to (1, 2, 3...)")
 async def shortcut_skip(interaction: discord.Interaction, position: int | None = None):
     await slave_skip.callback(interaction, position)
@@ -3663,6 +4260,7 @@ async def shortcut_skip(interaction: discord.Interaction, position: int | None =
     name="playlist",
     description="Fast shortcut for /slave playlist (interactive queue + scrollable full list)",
 )
+@app_commands.guild_only()
 @app_commands.describe(page="Page number to view (default: 1)")
 async def shortcut_playlist(interaction: discord.Interaction, page: int = 1):
     await slave_playlist.callback(interaction, page)
@@ -3672,23 +4270,57 @@ async def shortcut_playlist(interaction: discord.Interaction, page: int = 1):
     name="np",
     description="Fast shortcut for /slave nowplaying (rich player card & buttons)",
 )
+@app_commands.guild_only()
 async def shortcut_np(interaction: discord.Interaction):
     await slave_nowplaying.callback(interaction)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    """Global slash command error handler so unexpected failures reply cleanly instead of hanging."""
+    orig = getattr(error, "original", error)
+    cmd_name = getattr(interaction.command, "qualified_name", "unknown")
+    print(f"[APP COMMAND ERROR] /{cmd_name}: {orig!r}")
+
+    if isinstance(error, app_commands.NoPrivateMessage):
+        msg = "❌ Music commands can only be used inside a server."
+    elif isinstance(error, app_commands.BotMissingPermissions):
+        msg = "❌ I'm missing required permissions in this channel to run that command."
+    elif isinstance(error, app_commands.MissingPermissions):
+        msg = "❌ You don't have permission to use that command."
+    elif isinstance(error, app_commands.CheckFailure):
+        msg = "❌ You can't run that command here."
+    elif isinstance(orig, discord.Forbidden):
+        msg = "❌ I don't have permission to perform that action in this channel."
+    else:
+        msg = "⚠️ Something went wrong running that command. Please try again."
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 
 # =====================================================================
 # CHAT FALLBACK: ALLOWS "/slave ..." OR "!slave ..." IN TEXT CHAT
 # =====================================================================
+_TEXT_PREFIX_RE = re.compile(r"^[!/]slave(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
 
     raw = message.content.strip()
-    if not raw.lower().startswith(("/slave", "!slave")):
+    prefix_match = _TEXT_PREFIX_RE.match(raw)
+    if not prefix_match:
         return
 
-    remainder = raw[6:].strip()
+    remainder = (prefix_match.group(1) or "").strip()
     state = bot.get_guild_state(message.guild.id)
 
     if not remainder or remainder.lower() == "help":
@@ -3767,7 +4399,7 @@ async def on_message(message: discord.Message):
         deduped = []
         removed = 0
         for it in state.queue:
-            k = _normalize_for_match(it.get("title", ""))
+            k = _normalize_for_match(it.get("title", "")) or it.get("url", "")
             if k in seen:
                 _cleanup_track_temp_file(it)
                 removed += 1
@@ -3786,7 +4418,8 @@ async def on_message(message: discord.Message):
         state.normalize_audio = not state.normalize_audio
         save_active_session_snapshot(message.guild.id, state)
         await message.channel.send(
-            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}**."
+            f"🎚️ Studio Loudness Normalization is now **{'ON' if state.normalize_audio else 'OFF'}** "
+            "*(applies to the next track or `/slave seek`)*."
         )
     elif sub == "restore":
         _, msg = await bot.restore_guild_session(message.guild, message.author, message.channel)
@@ -3797,33 +4430,40 @@ async def on_message(message: discord.Message):
         else:
             prev_t = state.history.pop()
             if state.current:
-                state.queue.appendleft(dict(state.current))
+                cur_copy = dict(state.current)
+                cur_copy.pop("local_file", None)
+                state.queue.appendleft(cur_copy)
             state.queue.appendleft(prev_t)
+            state.user_skipped = True
             if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
-                state.user_skipped = True
+                if isinstance(state.voice_client.source, BufferedOpusSource):
+                    state.voice_client.source.keep_local_file = False
                 state.voice_client.stop()
             else:
                 await bot.play_next(message.guild.id)
             await message.channel.send(f"⏮️ Returning to **{prev_t['title']}**...")
-    elif sub == "seek" and arg:
+    elif sub == "seek":
         if not state.current or not state.voice_client:
             await message.channel.send("❌ Nothing is playing right now.")
         else:
-            sec = parse_duration_str(arg)
-            state.suppress_after_callback = True
-            if isinstance(state.voice_client.source, BufferedOpusSource):
-                state.voice_client.source.keep_local_file = True
-            state.voice_client.stop()
-            await bot.play_next(message.guild.id, seek_seconds=sec)
-            await message.channel.send(f"⏩ Jumped to `{format_seconds(sec)}`!")
+            sec = parse_seek_timestamp(arg)
+            if sec is None:
+                await message.channel.send(
+                    "❌ Invalid timestamp. Use `0:00`, `1:30`, `1:02:15`, or seconds like `90`."
+                )
+            else:
+                dur = int(state.current.get("duration") or 0)
+                if dur > 0 and sec >= dur:
+                    await message.channel.send(
+                        f"❌ Timestamp `{format_seconds(sec)}` is past the song duration (`{format_seconds(dur)}`)."
+                    )
+                else:
+                    await bot.play_next(message.guild.id, seek_seconds=sec)
+                    await message.channel.send(f"⏩ Jumped to `{format_seconds(sec)}`!")
     elif sub == "replay":
         if not state.current or not state.voice_client:
             await message.channel.send("❌ Nothing is playing right now.")
         else:
-            state.suppress_after_callback = True
-            if isinstance(state.voice_client.source, BufferedOpusSource):
-                state.voice_client.source.keep_local_file = True
-            state.voice_client.stop()
             await bot.play_next(message.guild.id, seek_seconds=0)
             await message.channel.send("⏪ Restarted current song!")
     elif sub == "pause":
@@ -3836,11 +4476,34 @@ async def on_message(message: discord.Message):
             if state.paused_at is not None:
                 state.started_at += time.monotonic() - state.paused_at
                 state.paused_at = None
+            state.auto_paused_alone = False
             state.voice_client.resume()
             await message.channel.send("▶️ Resumed playback.")
     elif sub == "skip":
-        if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
+        if arg and arg.isdigit():
+            position = int(arg)
+            if position < 1 or position > len(state.queue):
+                await message.channel.send(
+                    f"❌ Invalid position. Enter a number between 1 and {len(state.queue)}."
+                )
+            else:
+                for _ in range(position - 1):
+                    discarded = state.queue.popleft()
+                    _cleanup_track_temp_file(discarded)
+                target = state.queue[0]["title"]
+                state.consecutive_failures = 0
+                state.user_skipped = True
+                if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
+                    if isinstance(state.voice_client.source, BufferedOpusSource):
+                        state.voice_client.source.keep_local_file = False
+                    state.voice_client.stop()
+                else:
+                    await bot.play_next(message.guild.id)
+                await message.channel.send(f"⏭️ Jumped to **#{position}: {target}**!")
+        elif state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
             state.user_skipped = True
+            if isinstance(state.voice_client.source, BufferedOpusSource):
+                state.voice_client.source.keep_local_file = False
             state.voice_client.stop()
             await message.channel.send("⏭️ Skipped track.")
     elif sub == "stop":
@@ -3859,6 +4522,10 @@ async def on_message(message: discord.Message):
                 bot.trigger_pre_resolve(message.guild.id)
                 save_active_session_snapshot(message.guild.id, state)
                 await message.channel.send(f"↕️ Moved **{mv['title']}** from `#{f_pos}` to `#{t_pos}`!")
+            else:
+                await message.channel.send(f"❌ Positions must be between `1` and `{q_len}`.")
+        else:
+            await message.channel.send("❌ Usage: `!slave move <from_pos> <to_pos>` (e.g. `!slave move 8 1`).")
     elif sub == "playnext" and arg:
         status = await message.channel.send(f"🔎 Searching for `{arg}` to play next...")
         msg, embed, view = await handle_queue_tracks(
@@ -3884,8 +4551,8 @@ if __name__ == "__main__":
     active_token = resolve_discord_token()
     if not active_token or active_token == "YOUR_DISCORD_BOT_TOKEN_HERE":
         print(
-            "ERROR: No Discord token found! Save your token in ~/slave-bot/token.txt "
-            "or paste it on Line 35 of slave_bot.py."
+            f"ERROR: No Discord token found! Set the DISCORD_TOKEN environment variable "
+            f"or save your token in {TOKEN_FILE_PATH}."
         )
         sys.exit(1)
     bot.run(active_token)

@@ -52,18 +52,18 @@ sudo systemctl restart NetworkManager
 
 ## Step 3: Install Required System Packages
 
-Install Python, `ffmpeg` (for Opus audio encoding), `nodejs` (for 2026 YouTube stream challenge solving), `git`, and the GitHub CLI (`gh`):
+Install Python, `ffmpeg` (for Opus audio encoding), `nodejs` (for YouTube stream challenge solving), native voice libraries (`libsodium-dev`, `libopus0`), `git`, and the GitHub CLI (`gh`):
 ```bash
 sudo apt update
-sudo apt install -y python3 python3-pip python3-venv ffmpeg nodejs libffi-dev libnacl-dev git gh
+sudo apt install -y python3 python3-pip python3-venv ffmpeg nodejs libffi-dev libsodium-dev libopus0 git gh
 ```
 
 ---
 
-## Step 4: Set Up the Project Folder & Virtual Environment
+## Step 4: Clone the Repository & Set Up the Virtual Environment
 
 ```bash
-mkdir -p ~/slave-bot
+git clone https://github.com/terroreinhorn/Discord-Slave-Bot.git ~/slave-bot
 cd ~/slave-bot
 python3 -m venv venv
 ~/slave-bot/venv/bin/pip install --upgrade pip
@@ -124,12 +124,12 @@ chmod 600 ~/slave-bot/token.txt
 
 Whenever a new version is available on your GitHub repository (`https://github.com/terroreinhorn/Discord-Slave-Bot.git`), run:
 ```bash
-cd ~/slave-bot && git pull && ~/slave-bot/venv/bin/pip install -U -r requirements.txt && sudo systemctl restart slave-bot
+cd ~/slave-bot && git pull && ~/slave-bot/venv/bin/pip install -U -r requirements.txt && ~/slave-bot/venv/bin/pip install -U --pre "yt-dlp[default,curl-cffi]" && sudo systemctl restart slave-bot
 ```
 
 *(Optional Pro-Tip: Create a 1-word shortcut command called `update-slave`)*:
 ```bash
-echo "alias update-slave='cd ~/slave-bot && git pull && ~/slave-bot/venv/bin/pip install -U -r requirements.txt && sudo systemctl restart slave-bot'" >> ~/.bashrc
+echo "alias update-slave='cd ~/slave-bot && git pull && ~/slave-bot/venv/bin/pip install -U -r requirements.txt && ~/slave-bot/venv/bin/pip install -U --pre \"yt-dlp[default,curl-cffi]\" && sudo systemctl restart slave-bot'" >> ~/.bashrc
 source ~/.bashrc
 ```
 
@@ -157,9 +157,9 @@ source ~/.bashrc
 
 ## Step 9: Automatic Weekly `yt-dlp` Updates (`crontab`)
 
-YouTube updates its streaming signatures regularly. To have your Zorin OS laptop automatically update `yt-dlp` and restart `slave-bot` every Sunday at 4:00 AM:
+YouTube updates its streaming signatures regularly. To automatically update `yt-dlp` and restart `slave-bot` every Sunday at 4:00 AM without interactive `sudo` password prompts, add the job to **root's crontab** (`sudo crontab -e`) — replace `patrick` with your Linux username:
 ```bash
-(crontab -l 2>/dev/null; echo "0 4 * * 0 /home/patrick/slave-bot/venv/bin/pip install -U --pre 'yt-dlp[default,curl-cffi]' && sudo systemctl restart slave-bot") | crontab -
+(sudo crontab -l 2>/dev/null; echo "0 4 * * 0 su -s /bin/bash patrick -c '/home/patrick/slave-bot/venv/bin/pip install -U --pre \"yt-dlp[default,curl-cffi]\"' && systemctl restart slave-bot") | sudo crontab -
 ```
 
 ---
